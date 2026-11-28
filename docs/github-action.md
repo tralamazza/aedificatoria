@@ -20,7 +20,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: tralamazza/aedificatoria@v0.1.8
+      - uses: tralamazza/aedificatoria@v0.1.9
 ```
 
 No `setup-python`, no `fetch-depth: 0`, no base-resolution shell. `aed init
@@ -55,7 +55,7 @@ immutable because `v*` is protected.
 
 ```yaml
 - id: aed
-  uses: tralamazza/aedificatoria@v0.1.8
+  uses: tralamazza/aedificatoria@v0.1.9
   with:
     strict: true
 - if: steps.aed.outputs.verdict == 'review'
@@ -111,7 +111,7 @@ A `cargo-manifest` finding can stop analysis early. It still produces a
 `block` report and is not enforced in shadow mode.
 
 ```yaml
-- uses: tralamazza/aedificatoria@v0.1.8
+- uses: tralamazza/aedificatoria@v0.1.9
   with:
     enforce: false
 ```
