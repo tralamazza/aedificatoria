@@ -84,6 +84,10 @@ ADAPTERS: tuple[Adapter, ...] = (
 _BY_NAME = {adapter.name: adapter for adapter in ADAPTERS}
 
 
+def _adapter_by_name(name: str) -> Adapter | None:
+    return _BY_NAME.get(name)
+
+
 def get(path: str) -> Adapter | None:
     for adapter in ADAPTERS:
         if path.endswith(adapter.extensions):

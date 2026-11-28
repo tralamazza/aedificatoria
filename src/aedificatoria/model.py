@@ -90,6 +90,9 @@ class Context:
     changed: list[ChangedFile]
     config: "Config"
     config_path: str = "aed.toml"
+    rust_alternates: dict[str, set[str]] = field(
+        default_factory=dict, repr=False, compare=False
+    )
 
     def _safe_join(self, root: Path, path: str) -> Path | None:
         candidate = (root / path).resolve()

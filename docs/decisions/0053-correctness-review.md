@@ -31,10 +31,16 @@ in ABI, dependency, baseline, and history analysis.
   library target error blocks analysis and baseline refresh rather than erasing
   its API. Existing library files intentionally excluded from analysis are not
   missing targets. Discover explicit library roots by filename even without a
-  `.rs` extension, and record alternate API paths in the v4 snapshot when needed.
-  Wildcard imports and `#[path]` module attributes are not resolved. Compare
-  old Rust snapshots with the old per-file projection until refreshed; use the
-  new scanner for live diffs.
+  `.rs` extension, analyze them for API, syntax, tests, and complexity, and record
+  alternate API paths in the v4 snapshot when needed. Record alternate analysis
+  roots in the snapshot; snapshots without that key compare alternate-root tests
+  and complexity with the old `.rs`-only projection until refreshed. Restrict
+  alternate roots to the Git source inventory and check newly activated roots
+  even when unchanged. Manifest validation is not gated on Rust changes;
+  `use`-based dependency and edge scanning remains `.rs`-only. Wildcard imports
+  and `#[path]` module attributes are not resolved.
+  Compare old Rust snapshots with the old per-file projection until refreshed;
+  use the new scanner for live diffs.
 - Share bounded, process-local Rust syntax-tree and Cargo TOML caches across
   analysis passes. Only cache small inputs by exact text; do not cache repository
   inventories or the result of checking whether a target exists.
