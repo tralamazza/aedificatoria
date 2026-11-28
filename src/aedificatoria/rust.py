@@ -617,6 +617,15 @@ def _library_targets(
     return manifests, targets
 
 
+def _alternate_library_roots(
+    root: Path, config: Config, *, strict: bool = True
+) -> set[str]:
+    """Non-.rs explicit library roots that need Rust analysis in their own right."""
+    paths = tracked_files(root)
+    _manifests, targets = _library_targets(root, config, paths, strict=strict)
+    return {rel for rel, _identity in targets if not rel.endswith(EXTENSIONS)}
+
+
 def _read_project_sources(
     root: Path, config: Config, paths: list[str], roots: set[str]
 ) -> dict[str, RustFile]:

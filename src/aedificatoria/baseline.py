@@ -31,8 +31,13 @@ class BaselineError(RuntimeError):
     pass
 
 
-def _source_files(root: Path, config: Config) -> list[str]:
-    return tracked_source_files(root, config, (*languages.extensions(), "Cargo.toml"))
+def _source_files(
+    root: Path, config: Config, alternates: set[str] | None = None
+) -> list[str]:
+    if alternates is None:
+        alternates = rust._alternate_library_roots(root, config)
+    tracked = tracked_source_files(root, config, (*languages.extensions(), "Cargo.toml"))
+    return sorted(set(tracked) | alternates)
 
 
 def _mapping(value: object) -> dict[str, Any]:
@@ -55,19 +60,33 @@ def _file_facts(
     return adapter.test_info(tree), adapter.complexity(tree), surface
 
 
-def _collect_file(root: Path, rel: str, config: Config, data: dict[str, Any]) -> None:
+def _collect_file(
+    root: Path,
+    rel: str,
+    config: Config,
+    data: dict[str, Any],
+    alternates: set[str] = frozenset(),
+) -> None:
     if any(part in _SKIP_DIRS for part in Path(rel).parts[:-1]):
         return
     if config.is_excluded(rel) or config.is_metric_excluded(rel):
         return
-    adapter = languages.get(rel)
-    if adapter is None:
+    primary = languages.get(rel)
+    rust_root = rel in alternates
+    if primary is None and not rust_root:
         return
     try:
         text = read_text(root, rel)
     except (OSError, UnicodeDecodeError, ConfinedPathError):
         return
-    info, scores, surface = _file_facts(adapter.name, Path(rel).suffix, text)
+    if rust_root:
+        info, scores, _ = _file_facts(rust.NAME, ".rs", text)
+        surface: dict[str, str] = {}
+        if primary is not None and config.is_api(rel):
+            _, _, surface = _file_facts(primary.name, Path(rel).suffix, text)
+    else:
+        assert primary is not None
+        info, scores, surface = _file_facts(primary.name, Path(rel).suffix, text)
     if info.counts:
         data["tests"][rel] = dict(sorted(info.counts.items()))
     if info.cases:
@@ -77,7 +96,7 @@ def _collect_file(root: Path, rel: str, config: Config, data: dict[str, Any]) ->
     if scores:
         data["complexity"][rel] = dict(sorted(scores.items()))
     if config.is_api(rel):
-        if adapter.name == "python" and Path(rel).name == "__init__.py":
+        if primary is not None and primary.name == "python" and Path(rel).name == "__init__.py":
             surface = pyast._resolved_public_api(root, rel, config)
         if surface:
             data["api"][rel] = dict(sorted(surface.items()))
@@ -136,12 +155,14 @@ def _drop_file(data: dict[str, Any], path: str | None) -> None:
         data[key].pop(path, None)
 
 
-def _refresh_initializers(root: Path, config: Config, data: dict[str, Any]) -> None:
-    for rel in _source_files(root, config):
+def _refresh_initializers(
+    root: Path, config: Config, data: dict[str, Any], alternates: set[str] = frozenset()
+) -> None:
+    for rel in _source_files(root, config, alternates):
         if Path(rel).name != "__init__.py":
             continue
         data["api"].pop(rel, None)
-        _collect_file(root, rel, config, data)
+        _collect_file(root, rel, config, data, alternates)
 
 
 def _alternate_rust_paths(data: dict[str, Any]) -> set[str]:
@@ -179,9 +200,17 @@ def update(
     preserve_index: bool = False,
 ) -> dict[str, Any]:
     """Recompute changed paths and dependent package export surfaces."""
+    if any(
+        path is not None and Path(path).name == "Cargo.toml"
+        for _status, old_path, new_path in changes
+        for path in (old_path, new_path)
+    ):
+        # Manifest edits can add, remove, or relocate library roots; all facts can change.
+        return _collect(root, config, preserve_index=preserve_index)
     data = _copy_data(previous)
     if not preserve_index:
         jsts._clear_index_cache()
+    alternates = rust._alternate_library_roots(root, config)
     changed_python = False
     changed_paths: set[str] = set()
     for _status, old_path, new_path in changes:
@@ -191,9 +220,9 @@ def update(
             changed_python = True
         changed_paths.update(path for path in (old_path, new_path) if path is not None)
         if new_path is not None:
-            _collect_file(root, new_path, config, data)
+            _collect_file(root, new_path, config, data, alternates)
     if changed_python:
-        _refresh_initializers(root, config, data)
+        _refresh_initializers(root, config, data, alternates)
     legacy = previous.get("version") in _LEGACY_VERSIONS
     surfaces = rust._project_api(root, config, changed_paths=None if legacy else changed_paths)
     if surfaces is not None:
@@ -226,9 +255,10 @@ def _collect(
         "tests": {},
         "test_cases": {},
     }
-    sources = _source_files(root, config)
+    alternates = rust._alternate_library_roots(root, config)
+    sources = _source_files(root, config, alternates)
     for rel in sources:
-        _collect_file(root, rel, config, data)
+        _collect_file(root, rel, config, data, alternates)
     if any(rust._rust_api_path(rel) for rel in sources):
         _replace_rust_api(data, rust._project_api(root, config, legacy=legacy_rust_api) or {})
     return _finish(root, config, data, preserve_index=preserve_index)
@@ -343,6 +373,31 @@ def _rust_api_lookup(data: dict[str, Any], api: dict[str, Any]) -> dict[tuple[st
     })
 
 
+def _matched_alternate_api(
+    base_symbols: dict[str, str],
+    file: str,
+    rust_head: dict[tuple[str, str], str],
+    head_map: dict[str, Any],
+) -> dict[str, str]:
+    crate_symbols = {
+        name: signature
+        for name, signature in base_symbols.items()
+        if rust._is_crate_symbol(name)
+    }
+    matched = rust._matching_api(crate_symbols, file, rust_head)
+    other_symbols = {
+        name: signature
+        for name, signature in base_symbols.items()
+        if not rust._is_crate_symbol(name)
+    }
+    if other_symbols:
+        head_file = _api_symbols(head_map.get(file))
+        matched.update(
+            {name: signature for name, signature in head_file.items() if name in other_symbols}
+        )
+    return matched
+
+
 def _api_findings(baseline: dict[str, Any], head: dict[str, Any], config: Config) -> list[Finding]:
     base_map = _mapping(baseline.get("api"))
     head_map = _mapping(head.get("api"))
@@ -352,7 +407,7 @@ def _api_findings(baseline: dict[str, Any], head: dict[str, Any], config: Config
     for file, symbols in base_map.items():
         base_symbols = _api_symbols(symbols)
         if file.endswith(rust.EXTENSIONS) or file in alternates:
-            head_symbols = rust._matching_api(base_symbols, file, rust_head)
+            head_symbols = _matched_alternate_api(base_symbols, file, rust_head, head_map)
         else:
             head_symbols = _api_symbols(head_map.get(file))
         for symbol, signature in base_symbols.items():

@@ -382,8 +382,11 @@ findings from `cargo metadata --no-deps --offline`.
   skipped without reading them; conventional roots still get API coverage.
   Unreadable or malformed manifests and invalid explicit library targets block
   candidate analysis and prevent a baseline refresh. An existing library file
-  excluded from the scanner's inventory is not a missing target. Wildcard imports
-  and `#[path]` module attributes are not resolved.
+  excluded from the scanner's inventory is not a missing target. Alternate roots
+  also feed Rust syntax, test, and complexity analysis; `use`-based dependency
+  and edge scanning remains `.rs`-only. Eligible Cargo manifests are validated on
+  every run, including non-Rust diffs. Wildcard imports and `#[path]` module
+  attributes are not resolved.
 - History uses current config, does not re-evaluate historical ADRs, and `--all`
   does not recover squashed internals.
 - GitHub/GitLab fallback modes are opt-in, non-hermetic, and require `gh`/`glab`.
