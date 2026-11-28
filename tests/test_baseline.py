@@ -584,6 +584,94 @@ def test_malformed_manifest_blocks_python_only_change(repo: Path, commit, write)
     assert any(item.rule == "cargo-manifest" and item.path == "Cargo.toml" for item in findings)
 
 
+def test_malformed_manifest_blocks_clean_run(repo: Path, commit, write):
+    write(repo, "Cargo.toml", "[package\n")
+    commit(repo)
+
+    findings = evaluate(repo)
+    assert any(item.rule == "cargo-manifest" and item.path == "Cargo.toml" for item in findings)
+
+
+def test_malformed_manifest_blocks_python_only_change_without_manifest_edit(
+    repo: Path, commit, write
+):
+    write(repo, "Cargo.toml", "[package\n")
+    write(repo, "app.py", "value = 1\n")
+    commit(repo)
+
+    write(repo, "app.py", "value = 2\n")
+    findings = evaluate(repo)
+    assert any(item.rule == "cargo-manifest" and item.path == "Cargo.toml" for item in findings)
+
+
+@pytest.mark.parametrize("version", [3, 4])
+def test_old_snapshot_ignores_new_alternate_metrics(repo: Path, commit, write, version):
+    root = "src/core.txt"
+    write(repo, "Cargo.toml", f'[package]\nname = "app"\nversion = "0.1.0"\n[lib]\npath = "{root}"\n')
+    write(repo, root, "pub fn f() {}\n")
+    config = Config(cargo_advisory=False)
+    data = baseline.collect(repo, config)
+    assert data["rust_source_paths"] == [root]
+    assert data["complexity"][root] == {"f": 1}
+    data.pop("rust_source_paths", None)
+    data["complexity"].pop(root, None)
+    data["tests"].pop(root, None)
+    data["test_cases"].pop(root, None)
+    data["version"] = version
+    if version == 3:
+        data["api"].pop(root, None)
+        data.pop("rust_api_paths", None)
+        data["dependencies"] = [dep.partition(":")[2] for dep in data["dependencies"]]
+    baseline.write(repo, config.baseline_path, data)
+    commit(repo)
+
+    assert verdict(evaluate(repo, config)) == "allow"
+
+
+def test_manifest_activation_checks_unchanged_invalid_root(repo: Path, commit, write):
+    root = "src/core.txt"
+    write(repo, "Cargo.toml", '[package]\nname = "app"\nversion = "0.1.0"\n')
+    write(repo, root, "pub fn broken( {\n")
+    commit(repo)
+
+    write(
+        repo,
+        "Cargo.toml",
+        f'[package]\nname = "app"\nversion = "0.1.0"\n[lib]\npath = "{root}"\n',
+    )
+    findings = evaluate(repo, Config(cargo_advisory=False))
+    assert any(item.rule == "syntax-error" and item.path == root for item in findings)
+
+
+def test_manifest_activation_checks_unchanged_complexity(repo: Path, commit, write):
+    root = "src/core.txt"
+    write(repo, "Cargo.toml", '[package]\nname = "app"\nversion = "0.1.0"\n')
+    write(repo, root, "pub struct Client;\npub fn pick(x: i32) -> i32 { if x > 0 { 1 } else { 0 } }\n")
+    commit(repo)
+
+    write(
+        repo,
+        "Cargo.toml",
+        f'[package]\nname = "app"\nversion = "0.1.0"\n[lib]\npath = "{root}"\n',
+    )
+    findings = evaluate(repo, Config(cargo_advisory=False, max_complexity=1))
+    assert any(item.rule == "complexity" and item.path == root for item in findings)
+
+
+def test_gitignored_alternate_root_is_not_analyzed(repo: Path, commit, write):
+    root = "src/core.txt"
+    write(repo, "Cargo.toml", f'[package]\nname = "app"\nversion = "0.1.0"\n[lib]\npath = "{root}"\n')
+    write(repo, ".gitignore", f"{root}\n")
+    write(repo, root, "#[test]\nfn t() { assert!(true); }\npub fn f() { if 1 > 0 { } }\n")
+    commit(repo)
+
+    data = baseline.collect(repo, Config(cargo_advisory=False))
+    assert data["rust_source_paths"] == []
+    assert root not in data["api"]
+    assert root not in data["tests"]
+    assert root not in data["complexity"]
+
+
 def test_symlinked_cargo_manifest_keeps_conventional_rust_api(repo: Path, commit, write, capsys):
     write(repo, "package-metadata.toml", '[package]\nname = "app"\nversion = "0.1.0"\n')
     (repo / "Cargo.toml").symlink_to("package-metadata.toml")

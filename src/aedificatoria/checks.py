@@ -40,6 +40,32 @@ def _file_adapter(path: str, alternates: set[str]) -> languages.Adapter | None:
     return languages.get(path)
 
 
+def check_cargo_manifests(ctx: Context) -> list[Finding]:
+    cache = ctx.rust_alternates
+    cache["base"] = rust._alternate_library_roots(ctx.base_dir, ctx.config, strict=False)
+    cache["head"] = rust._alternate_library_roots(ctx.repo, ctx.config)
+    return []
+
+
+def _new_alternate_roots(ctx: Context, relevant: list[ChangedFile]) -> list[str]:
+    base_alternates, head_alternates = _rust_alternates(ctx)
+    changed = {path for item in relevant for path in (item.path, item.base_path)}
+    return sorted(head_alternates - base_alternates - changed)
+
+
+def _syntax_finding(path: str, error: tuple[int, str, str]) -> Finding:
+    line, message, evidence = error
+    detail = "" if message in {"syntax error", "missing syntax"} else f": {message}"
+    return Finding(
+        "syntax-error",
+        "error",
+        f"Syntax error{detail}",
+        path=path,
+        line=line,
+        evidence=evidence,
+    )
+
+
 def _top_dirs(files: list[ChangedFile], limit: int = 5) -> str:
     counts = Counter(item.path.split("/", 1)[0] if "/" in item.path else "(root)" for item in files)
     return ", ".join(f"{name}:{count}" for name, count in counts.most_common(limit))
@@ -95,18 +121,13 @@ def check_syntax_errors(ctx: Context) -> list[Finding]:
             and languages.syntax_error(base_adapter, item.base_path, base_text) is not None
         ):
             continue
-        line, message, evidence = error
-        detail = "" if message in {"syntax error", "missing syntax"} else f": {message}"
-        findings.append(
-            Finding(
-                "syntax-error",
-                "error",
-                f"Syntax error{detail}",
-                path=item.path,
-                line=line,
-                evidence=evidence,
-            )
-        )
+        findings.append(_syntax_finding(item.path, error))
+    adapter = languages._adapter_by_name(rust.NAME)
+    if adapter is not None:
+        for root in _new_alternate_roots(ctx, relevant):
+            error = languages.syntax_error(adapter, root, ctx.head_text(root))
+            if error is not None:
+                findings.append(_syntax_finding(root, error))
     return findings
 
 
@@ -462,8 +483,13 @@ def check_baseline(ctx: Context) -> list[Finding]:
                 path=ctx.config.baseline_path,
             )
         ]
+    legacy = previous["version"] in baseline._LEGACY_VERSIONS
+    alternate_metrics = baseline._alternate_source_paths(previous) is not None
     head = baseline._collect(
-        ctx.repo, ctx.config, legacy_rust_api=previous["version"] in baseline._LEGACY_VERSIONS
+        ctx.repo,
+        ctx.config,
+        legacy_rust_api=legacy,
+        alternate_metrics=alternate_metrics,
     )
     return baseline.compare(previous, head, ctx.config)
 
@@ -573,6 +599,45 @@ def _complexity_findings(
     return findings
 
 
+def _complexity_file_findings(
+    ctx: Context,
+    item: ChangedFile,
+    base_alternates: set[str],
+    head_alternates: set[str],
+) -> list[Finding]:
+    adapter = _file_adapter(item.path, head_alternates)
+    if (
+        adapter is None
+        or ctx.config.is_test(item.path)
+        or ctx.config.is_metric_excluded(item.path)
+    ):
+        return []
+    head_tree = adapter.parse_text(item.path, ctx.head_text(item.path))
+    if head_tree is None:
+        return []
+    base_adapter = _file_adapter(item.base_path, base_alternates)
+    if base_adapter is not adapter:
+        return _complexity_findings(ctx.config, item.path, {}, adapter.complexity(head_tree))
+    base_tree = base_adapter.parse_text(item.base_path, ctx.base_text(item.base_path))
+    base_scores = base_adapter.complexity(base_tree) if base_tree is not None else {}
+    return _complexity_findings(ctx.config, item.path, base_scores, adapter.complexity(head_tree))
+
+
+def _new_root_complexity_findings(ctx: Context, relevant: list[ChangedFile]) -> list[Finding]:
+    adapter = languages._adapter_by_name(rust.NAME)
+    if adapter is None:
+        return []
+    findings: list[Finding] = []
+    for root in _new_alternate_roots(ctx, relevant):
+        if ctx.config.is_test(root) or ctx.config.is_metric_excluded(root):
+            continue
+        head_tree = adapter.parse_text(root, ctx.head_text(root))
+        if head_tree is None:
+            continue
+        findings.extend(_complexity_findings(ctx.config, root, {}, adapter.complexity(head_tree)))
+    return findings
+
+
 def check_complexity(ctx: Context) -> list[Finding]:
     findings: list[Finding] = []
     relevant = _relevant(ctx)
@@ -580,29 +645,10 @@ def check_complexity(ctx: Context) -> list[Finding]:
         return findings
     base_alternates, head_alternates = _rust_alternates(ctx)
     for item in relevant:
-        adapter = _file_adapter(item.path, head_alternates)
-        if (
-            adapter is None
-            or ctx.config.is_test(item.path)
-            or ctx.config.is_metric_excluded(item.path)
-        ):
-            continue
-        head_tree = adapter.parse_text(item.path, ctx.head_text(item.path))
-        if head_tree is None:
-            continue
-        base_adapter = _file_adapter(item.base_path, base_alternates)
-        same_language = base_adapter is adapter
-        base_tree = (
-            base_adapter.parse_text(item.base_path, ctx.base_text(item.base_path))
-            if same_language and base_adapter is not None
-            else None
+        findings.extend(
+            _complexity_file_findings(ctx, item, base_alternates, head_alternates)
         )
-        base_scores = (
-            base_adapter.complexity(base_tree)
-            if same_language and base_adapter is not None and base_tree is not None
-            else {}
-        )
-        findings.extend(_complexity_findings(ctx.config, item.path, base_scores, adapter.complexity(head_tree)))
+    findings.extend(_new_root_complexity_findings(ctx, relevant))
     return findings
 
 
@@ -955,6 +1001,7 @@ def check_cargo_advisory(ctx: Context) -> list[Finding]:
 def run_checks(ctx: Context) -> list[Finding]:
     findings: list[Finding] = []
     for check in (
+        check_cargo_manifests,
         check_syntax_errors,
         check_change_amplification,
         check_guard_config,

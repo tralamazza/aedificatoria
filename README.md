@@ -211,9 +211,11 @@ require a refresh.
 Schema v4 records dependencies as `language:module`. Rust library API is keyed
 by Cargo package and library name plus the qualified Rust symbol, not by its
 declaration or impl file. Without a unique Cargo identity, the crate root path
-distinguishes library targets. Older snapshots remain readable: the ratchet
-uses their unqualified dependency names and original per-file Rust scanner
-until refreshed. Live diffs always use the current scanner.
+distinguishes library targets. Alternate-root test and complexity metrics are
+keyed by `rust_source_paths`; snapshots without that key compare with the old
+`.rs`-only projection until refreshed. Older snapshots remain readable: the
+ratchet uses their unqualified dependency names and original per-file Rust
+scanner until refreshed. Live diffs always use the current scanner.
 `aed init --baseline` creates a missing snapshot but never refreshes an existing one.
 
 ## History audit
@@ -384,9 +386,12 @@ findings from `cargo metadata --no-deps --offline`.
   candidate analysis and prevent a baseline refresh. An existing library file
   excluded from the scanner's inventory is not a missing target. Alternate roots
   also feed Rust syntax, test, and complexity analysis; `use`-based dependency
-  and edge scanning remains `.rs`-only. Eligible Cargo manifests are validated on
-  every run, including non-Rust diffs. Wildcard imports and `#[path]` module
-  attributes are not resolved.
+  and edge scanning remains `.rs`-only. Alternate roots are limited to Git's
+  tracked/untracked source inventory, so ignored generated roots are not
+  analyzed; newly activated roots are checked for syntax and complexity even
+  when unchanged. Eligible Cargo manifests are validated on every run, including
+  non-Rust diffs. Wildcard imports and `#[path]` module attributes are not
+  resolved.
 - History uses current config, does not re-evaluate historical ADRs, and `--all`
   does not recover squashed internals.
 - GitHub/GitLab fallback modes are opt-in, non-hermetic, and require `gh`/`glab`.

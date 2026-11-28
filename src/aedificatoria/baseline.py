@@ -145,6 +145,11 @@ def _copy_data(previous: dict[str, Any]) -> dict[str, Any]:
         "tests": {key: dict(value) for key, value in _mapping(previous.get("tests")).items()},
         "test_cases": {key: dict(value) for key, value in _mapping(previous.get("test_cases")).items()},
         **({"rust_api_paths": sorted(alternate_paths)} if alternate_paths else {}),
+        **(
+            {"rust_source_paths": list(previous["rust_source_paths"])}
+            if isinstance(previous.get("rust_source_paths"), list)
+            else {}
+        ),
     }
 
 
@@ -170,6 +175,13 @@ def _alternate_rust_paths(data: dict[str, Any]) -> set[str]:
     return {path for path in paths if isinstance(path, str)} if isinstance(paths, list) else set()
 
 
+def _alternate_source_paths(data: dict[str, Any]) -> set[str] | None:
+    paths = data.get("rust_source_paths")
+    if not isinstance(paths, list):
+        return None
+    return {path for path in paths if isinstance(path, str)}
+
+
 def _replace_rust_api(data: dict[str, Any], surfaces: dict[str, dict[str, str]]) -> None:
     api = data["api"]
     for rel in tuple(api):
@@ -191,26 +203,21 @@ def _replace_rust_api(data: dict[str, Any], surfaces: dict[str, dict[str, str]])
         api.setdefault(rel, {}).update(surface)
 
 
-def update(
-    previous: dict[str, Any],
-    root: Path,
-    config: Config,
-    changes: list[tuple[str, str | None, str | None]],
-    *,
-    preserve_index: bool = False,
-) -> dict[str, Any]:
-    """Recompute changed paths and dependent package export surfaces."""
-    if any(
+def _manifest_changed(changes: list[tuple[str, str | None, str | None]]) -> bool:
+    return any(
         path is not None and Path(path).name == "Cargo.toml"
         for _status, old_path, new_path in changes
         for path in (old_path, new_path)
-    ):
-        # Manifest edits can add, remove, or relocate library roots; all facts can change.
-        return _collect(root, config, preserve_index=preserve_index)
-    data = _copy_data(previous)
-    if not preserve_index:
-        jsts._clear_index_cache()
-    alternates = rust._alternate_library_roots(root, config)
+    )
+
+
+def _apply_changes(
+    root: Path,
+    config: Config,
+    data: dict[str, Any],
+    alternates: set[str],
+    changes: list[tuple[str, str | None, str | None]],
+) -> tuple[bool, set[str]]:
     changed_python = False
     changed_paths: set[str] = set()
     for _status, old_path, new_path in changes:
@@ -221,12 +228,35 @@ def update(
         changed_paths.update(path for path in (old_path, new_path) if path is not None)
         if new_path is not None:
             _collect_file(root, new_path, config, data, alternates)
+    return changed_python, changed_paths
+
+
+def update(
+    previous: dict[str, Any],
+    root: Path,
+    config: Config,
+    changes: list[tuple[str, str | None, str | None]],
+    *,
+    preserve_index: bool = False,
+) -> dict[str, Any]:
+    """Recompute changed paths and dependent package export surfaces."""
+    if _manifest_changed(changes):
+        # Manifest edits can add, remove, or relocate library roots; all facts can change.
+        return _collect(root, config, preserve_index=preserve_index)
+    data = _copy_data(previous)
+    if not preserve_index:
+        jsts._clear_index_cache()
+    alternates = rust._alternate_library_roots(root, config)
+    if _alternate_source_paths(previous) is None and alternates:
+        return _collect(root, config, preserve_index=preserve_index)
+    changed_python, changed_paths = _apply_changes(root, config, data, alternates, changes)
     if changed_python:
         _refresh_initializers(root, config, data, alternates)
     legacy = previous.get("version") in _LEGACY_VERSIONS
     surfaces = rust._project_api(root, config, changed_paths=None if legacy else changed_paths)
     if surfaces is not None:
         _replace_rust_api(data, surfaces)
+    data["rust_source_paths"] = sorted(alternates)
     return _finish(root, config, data, preserve_index=preserve_index)
 
 
@@ -245,6 +275,7 @@ def _collect(
     *,
     preserve_index: bool = False,
     legacy_rust_api: bool = False,
+    alternate_metrics: bool = True,
 ) -> dict[str, Any]:
     data: dict[str, Any] = {
         "version": VERSION,
@@ -255,10 +286,11 @@ def _collect(
         "tests": {},
         "test_cases": {},
     }
-    alternates = rust._alternate_library_roots(root, config)
+    alternates = rust._alternate_library_roots(root, config) if alternate_metrics else set()
     sources = _source_files(root, config, alternates)
     for rel in sources:
         _collect_file(root, rel, config, data, alternates)
+    data["rust_source_paths"] = sorted(alternates)
     if any(rust._rust_api_path(rel) for rel in sources):
         _replace_rust_api(data, rust._project_api(root, config, legacy=legacy_rust_api) or {})
     return _finish(root, config, data, preserve_index=preserve_index)
