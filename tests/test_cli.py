@@ -96,6 +96,88 @@ def test_cli_staged_checks_staged_config(repo: Path, commit, write, capsys):
     assert any(item["rule"] == "guard-config" for item in payload["findings"])
 
 
+@pytest.mark.parametrize("staged", [False, True])
+def test_cli_base_comes_from_committed_policy(repo: Path, commit, write, capsys, staged):
+    older_policy = '[aed]\nbase = "older"\n'
+    write(repo, "aed.toml", older_policy)
+    commit(repo, "older policy")
+    subprocess.run(["git", "-C", str(repo), "branch", "older"], check=True)
+
+    write(repo, "aed.toml", '[aed]\nbase = "HEAD"\n')
+    commit(repo, "current policy")
+    expected_base = subprocess.check_output(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"], text=True
+    ).strip()
+
+    write(repo, "aed.toml", older_policy)
+    args = ["check", "--path", str(repo), "--json"]
+    if staged:
+        subprocess.run(["git", "-C", str(repo), "add", "aed.toml"], check=True)
+        args.append("--staged")
+    assert main(args) == 2
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["base"] == expected_base
+    assert any(item["rule"] == "guard-config" for item in payload["findings"])
+
+
+def test_cli_uses_committed_custom_config_base(repo: Path, commit, write, capsys):
+    path = "policy/guard[ci].toml"
+    write(repo, path, '[aed]\nbase = "comparison"\n')
+    commit(repo, "comparison point")
+    subprocess.run(["git", "-C", str(repo), "branch", "comparison"], check=True)
+    expected = subprocess.check_output(
+        ["git", "-C", str(repo), "rev-parse", "comparison"], text=True
+    ).strip()
+    write(repo, "README.md", "a later committed change\n")
+    commit(repo, "document project")
+
+    assert main(["check", "--path", str(repo), "--config", str(repo / path), "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["base"] == expected
+    assert payload["changed"]["files"] == 1
+
+
+def test_cli_does_not_follow_symlink_for_committed_base(repo: Path, commit, write, capsys):
+    write(repo, "policy.toml", '[aed]\nbase = "HEAD"\n')
+    path = repo / "aed.toml"
+    path.symlink_to("policy.toml")
+    commit(repo)
+    path.unlink()
+    write(repo, "aed.toml", '[aed]\nbase = "HEAD"\n')
+
+    assert main(["check", "--path", str(repo)]) == 2
+    assert "must be a regular file" in capsys.readouterr().err
+
+
+def test_cli_reports_unavailable_committed_config_blob(repo: Path, commit, write, monkeypatch, capsys):
+    from aedificatoria import git
+
+    write(repo, "aed.toml", '[aed]\nbase = "HEAD"\n')
+    commit(repo)
+    head = git.resolve_commit(repo, "HEAD")
+    real_git = git._git
+
+    def run_git(root, *args, **kwargs):
+        if args[0] == "ls-tree":
+            return subprocess.CompletedProcess(args, 0, stdout=b"100644 blob abc BAD\taed.toml\0")
+        return real_git(root, *args, **kwargs)
+
+    monkeypatch.setattr(git, "_git", run_git)
+    assert main(["check", "--path", str(repo)]) == 2
+    assert f"aed.toml at {head[:12]}: blob size unavailable" in capsys.readouterr().err
+
+
+def test_cli_rejects_oversized_committed_config(repo: Path, commit, write, capsys):
+    limit = 1024 * 1024
+    write(repo, "aed.toml", "#" + " " * limit)
+    commit(repo)
+    write(repo, "aed.toml", "[aed]\n")
+
+    assert main(["check", "--path", str(repo)]) == 2
+    error = capsys.readouterr().err
+    assert "aed.toml at " in error and f"exceeds {limit} bytes" in error
+
+
 def test_cli_staged_honors_hook_index(repo: Path, commit, write, capsys, monkeypatch, tmp_path):
     strong = "def test_one():\n    assert 1 == 1\n    assert 2 == 2\n"
     weak = "def test_one():\n    assert 1 == 1\n"
@@ -257,8 +339,14 @@ def test_cli_github_annotations(repo: Path, commit, write, capsys):
 
     assert main(["check", "--path", str(repo), "--github-annotations"]) == 2
     out = capsys.readouterr().out
-    assert "::error title=aed%3A one-way-door,file=migrations/0001_init.sql" in out
-    assert "VERDICT: BLOCK" in out
+    start, verdict, end, annotation, *_ = (
+        line for line in out.splitlines() if line.startswith(("::", "VERDICT"))
+    )
+    token = start.removeprefix("::stop-commands::")
+    assert token != start and token
+    assert end == f"::{token}::"
+    assert annotation.startswith("::error title=aed%3A one-way-door,file=migrations/0001_init.sql")
+    assert verdict.startswith("VERDICT: BLOCK")
 
 
 def test_cli_rejects_json_with_annotations(repo: Path, capsys):
@@ -278,12 +366,15 @@ def test_cli_init_github_and_baseline(repo: Path, write, commit, capsys):
     text = workflow.read_text(encoding="utf-8")
     assert f"tralamazza/aedificatoria@v{__version__}" in text
     assert "merge_group:" in text
-    assert (repo / "aed-baseline.json").is_file()
+    baseline = repo / "aed-baseline.json"
+    original = baseline.read_bytes()
     output = capsys.readouterr().out
     assert "created  .github/workflows/aed.yml" in output
     assert "created  aed-baseline.json" in output
 
+    write(repo, "src/app.py", "answer = 42\n\ndef extra():\n    return answer\n")
     assert main(["init", "--github", "--baseline", "--path", str(repo)]) == 0
     output = capsys.readouterr().out
     assert "exists   .github/workflows/aed.yml" in output
     assert "exists   aed-baseline.json" in output
+    assert baseline.read_bytes() == original

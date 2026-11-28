@@ -4,17 +4,20 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
+from contextlib import ExitStack
 from pathlib import Path
 
 from . import __version__
 from . import doctor as doctor_tools
 from . import forge
-from .config import Config, ConfigError, load_config
-from .git import GitError, base_worktree, changed_files, index_tree, repo_root, resolve_commit
+from .config import Config, ConfigError, _MAX_CONFIG_BYTES, _parse_config, load_config
+from .git import GitError, _read_commit_file, base_worktree, changed_files, index_tree, repo_root, resolve_commit
 from .model import ChangedFile, Context
 from .paths import ConfinedPathError
 from .report import (
+    _suspend_workflow_commands,
     exit_code,
     json_payload,
     render_annotations,
@@ -45,7 +48,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     check = sub.add_parser("check", help="Check changes against a base commit")
     _add_path(check)
-    check.add_argument("--base", default=None, help="Base revision (default: aed.toml or HEAD)")
+    check.add_argument("--base", default=None, help="Base revision (default: config at HEAD, or HEAD)")
     check.add_argument("--config", default=None, help="Config path (default: aed.toml)")
     check.add_argument(
         "--staged",
@@ -86,7 +89,7 @@ def build_parser() -> argparse.ArgumentParser:
     init.add_argument(
         "--baseline",
         action="store_true",
-        help="Write the metric baseline after creating the config",
+        help="Create the metric baseline if it does not exist",
     )
 
     baseline_cmd = sub.add_parser("baseline", help="Write the persistent metric baseline")
@@ -148,7 +151,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _run_check(
-    repo: Path,
+    base_dir: Path,
     head_dir: Path,
     base_ref: str,
     commit: str,
@@ -158,17 +161,16 @@ def _run_check(
 ):
     from .checks import run_checks
 
-    with base_worktree(repo, commit) as base_dir:
-        context = Context(
-            repo=head_dir,
-            base_ref=base_ref,
-            base_commit=commit,
-            base_dir=base_dir,
-            changed=changed,
-            config=config,
-            config_path=config_path,
-        )
-        return run_checks(context)
+    context = Context(
+        repo=head_dir,
+        base_ref=base_ref,
+        base_commit=commit,
+        base_dir=base_dir,
+        changed=changed,
+        config=config,
+        config_path=config_path,
+    )
+    return run_checks(context)
 
 
 def _validate_report_args(args: argparse.Namespace) -> int:
@@ -220,7 +222,12 @@ def _emit_reports(
     if args.json:
         print(json.dumps(payload, indent=2))
     else:
-        print(render_text(findings, commit, changed))
+        text = render_text(findings, commit, changed)
+        if args.github_annotations:
+            with _suspend_workflow_commands():
+                print(text)
+        else:
+            print(text)
     if args.github_annotations:
         annotations = render_annotations(findings)
         if annotations:
@@ -233,29 +240,31 @@ def cmd_check(args: argparse.Namespace) -> int:
     if invalid:
         return invalid
     repo = repo_root(Path(args.path))
-    config_path = args.config or "aed.toml"
-    if args.config:
-        candidate = Path(args.config)
-        if not candidate.is_absolute():
-            candidate = repo / candidate
-        if not candidate.is_file():
+    candidate = Path(os.path.abspath(repo / (args.config or "aed.toml")))
+    config_path = (
+        candidate.relative_to(repo).as_posix() if candidate.is_relative_to(repo) else str(candidate)
+    )
+    with ExitStack() as stack:
+        head_dir = stack.enter_context(index_tree(repo)) if args.staged else repo
+        if args.config and not (head_dir / config_path).is_file():
             print(f"aed: config not found: {args.config}", file=sys.stderr)
             return 2
-    if args.staged:
-        with index_tree(repo) as head_dir:
-            config = load_config(head_dir, config_path)
-            base_ref = args.base or config.base
-            commit = resolve_commit(repo, base_ref)
-            changed = changed_files(repo, commit, staged=True)
-            findings = _run_check(
-                repo, head_dir, base_ref, commit, changed, config, config_path
-            )
-    else:
-        config = load_config(repo, config_path)
-        base_ref = args.base or config.base
-        commit = resolve_commit(repo, base_ref)
-        changed = changed_files(repo, commit)
-        findings = _run_check(repo, repo, base_ref, commit, changed, config, config_path)
+
+        base_ref = args.base
+        head_commit = ""
+        if not base_ref:
+            head_commit = resolve_commit(repo, "HEAD")
+            if Path(config_path).is_absolute():
+                base_ref = load_config(repo, config_path).base
+            else:
+                data = _read_commit_file(repo, head_commit, config_path, max_bytes=_MAX_CONFIG_BYTES)
+                base_ref = "HEAD" if data is None else _parse_config(data, config_path).base
+        commit = head_commit if base_ref == "HEAD" and head_commit else resolve_commit(repo, base_ref)
+        base_dir = stack.enter_context(base_worktree(repo, commit))
+
+        config = load_config(head_dir, config_path)
+        changed = changed_files(repo, commit, staged=args.staged)
+        findings = _run_check(base_dir, head_dir, base_ref, commit, changed, config, config_path)
 
     return _emit_reports(
         args,
@@ -370,14 +379,15 @@ def _init_baseline(root: Path) -> tuple[Path, bool]:
     config = load_config(root)
     if not config.baseline_path:
         raise ValueError("baseline_path is empty; baseline is disabled")
-    target = root / config.baseline_path
-    present = target.exists()
     try:
+        path = baseline_store._baseline_path(root, config.baseline_path)
+        if path.is_file():
+            return path, True
         data = baseline_store.collect(root, config)
         path = baseline_store.write(root, config.baseline_path, data)
     except baseline_store.BaselineError as exc:
         raise ValueError(str(exc)) from exc
-    return path, present
+    return path, False
 
 
 def cmd_init(args: argparse.Namespace) -> int:

@@ -578,10 +578,13 @@ def _abi_record(
     name = name_override or _name(_field(node, "name"))
     if not name:
         return
+    key = prefix + name
+    body = _field(node, "body")
+    if body is None and key in api:
+        return
     parts = [node.type, _record_header(node)]
     if template_params:
         parts.append(template_params)
-    body = _field(node, "body")
     if body is not None:
         for child in body.named_children:
             if child.type == "field_declaration":
@@ -605,7 +608,7 @@ def _abi_record(
                     parts.append(
                         "virtual:" + _semantic_text(_function_signature(child, declarator))
                     )
-    api[prefix + name] = "|".join(parts)
+    api[key] = "|".join(parts)
 
 
 def _abi_enum(
@@ -669,6 +672,17 @@ def _abi_declarations(container: Node, prefix: str, api: dict[str, str]) -> None
                     _abi_enum(nested, prefix, api, template_params)
         elif kind in {"struct_specifier", "class_specifier", "union_specifier"}:
             _abi_record(child, prefix, api)
+        elif kind == "declaration":
+            record = _field(child, "type")
+            if (
+                record is not None
+                and record.type in {"struct_specifier", "class_specifier", "union_specifier", "enum_specifier"}
+                and _field(record, "body") is not None
+            ):
+                if record.type == "enum_specifier":
+                    _abi_enum(record, prefix, api)
+                else:
+                    _abi_record(record, prefix, api)
         elif kind == "enum_specifier":
             _abi_enum(child, prefix, api)
         elif kind == "type_definition":

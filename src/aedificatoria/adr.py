@@ -12,6 +12,7 @@ from .paths import ConfinedPathError, confined
 CONFIG_TEMPLATE = """# Aedificatoria configuration.
 
 [aed]
+# `aed check` reads this default from the config at HEAD; --base overrides it.
 base = "HEAD"
 adr_dir = "docs/decisions"
 source_roots = ["src", "."]

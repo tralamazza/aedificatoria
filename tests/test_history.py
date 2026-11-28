@@ -124,6 +124,33 @@ def test_history_parallel_matches_sequential(repo: Path, commit, write):
     ]
 
 
+def test_history_parallel_matches_sequential_with_inherited_tsconfig(repo: Path, commit, write):
+    write(repo, "package.json", '{"name": "app"}\n')
+    write(repo, "tsconfig.json", '{"extends": "./config/workspace.json"}\n')
+    write(repo, "config/workspace.json", '{"extends": ["./common", "./overrides"]}\n')
+    alias = '{"compilerOptions": {"baseUrl": "..", "paths": {"@app/*": ["src/*"]}}}\n'
+    write(repo, "config/common.json", alias)
+    write(repo, "src/helper.ts", "export const value = 1;\n")
+    write(repo, "src/app.ts", "import { value } from '@app/helper';\nexport const app = value;\n")
+    commit(repo, "initial alias")
+    write(repo, "README.md", "App\n")
+    commit(repo, "add readme")
+    # The edit starts a fresh chunk for two workers but reuses the sequential index.
+    write(repo, "config/common.json", '{"compilerOptions": {"paths": {}}}\n')
+    commit(repo, "remove inherited alias")
+    write(repo, "config/overrides.json", alias)
+    commit(repo, "add previously missing override")
+
+    sequential = history.evaluate(repo, Config(), limit=4, jobs=1)
+    parallel = history.evaluate(repo, Config(), limit=4, jobs=2)
+    assert [point.as_dict() for point in parallel] == [point.as_dict() for point in sequential]
+    assert [point.dependencies for point in sequential] == [0, 0, 1, 0]
+    assert any(
+        "new dependencies" in item.message and "javascript:@app/helper" in item.message
+        for item in sequential[2].regressions
+    )
+
+
 def test_history_head_ref(repo: Path, commit, write):
     write(repo, "app.py", "value = 1\n")
     commit(repo, "first")

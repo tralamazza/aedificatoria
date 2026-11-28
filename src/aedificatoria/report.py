@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import re
+import secrets
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Any
 
 from .model import SEVERITY_RANK, ChangedFile, Finding
@@ -18,6 +21,7 @@ REMEDIES = {
     "baseline": "Fix the regression, or refresh the baseline with an accepted ADR.",
     "test-tampering": "Restore the removed test or assertion.",
     "syntax-error": "Fix the parse error.",
+    "cargo-manifest": "Fix the Cargo manifest before comparing or refreshing Rust API.",
     "test-config": "Restore the test configuration.",
     "import-cycle": "Remove the new package cycle.",
     "forbidden-edge": "Remove the forbidden dependency edge.",
@@ -32,6 +36,16 @@ REMEDIES = {
 
 def safe_text(value: str) -> str:
     return _CONTROL.sub(lambda match: f"\\x{ord(match.group(0)):02x}", value)
+
+
+@contextmanager
+def _suspend_workflow_commands() -> Iterator[None]:
+    token = secrets.token_hex(32)
+    print(f"::stop-commands::{token}", flush=True)
+    try:
+        yield
+    finally:
+        print(f"::{token}::", flush=True)
 
 
 def verdict(findings: list[Finding]) -> str:
@@ -77,8 +91,14 @@ def json_payload(findings: list[Finding], base_commit: str, changed: list[Change
 def render_text(findings: list[Finding], base_commit: str, changed: list[ChangedFile]) -> str:
     added = sum(item.added for item in changed)
     deleted = sum(item.deleted for item in changed)
+    return _render_text(findings, base_commit, len(changed), added, deleted)
+
+
+def _render_text(
+    findings: list[Finding], base_commit: str, files: int, added: int, deleted: int
+) -> str:
     lines = [
-        f"AEDIFICATORIA  base {base_commit[:12]}  changed {len(changed)} files (+{added}/-{deleted})",
+        f"AEDIFICATORIA  base {base_commit[:12]}  changed {files} files (+{added}/-{deleted})",
         "",
     ]
     if not findings:
@@ -146,14 +166,20 @@ def _summary_cell(value: str) -> str:
 
 def render_summary(findings: list[Finding], base_commit: str, changed: list[ChangedFile]) -> str:
     """Render a Markdown step summary suitable for $GITHUB_STEP_SUMMARY."""
-    totals = counts(findings)
     added = sum(item.added for item in changed)
     deleted = sum(item.deleted for item in changed)
+    return _render_summary(findings, base_commit, len(changed), added, deleted)
+
+
+def _render_summary(
+    findings: list[Finding], base_commit: str, files: int, added: int, deleted: int
+) -> str:
+    totals = counts(findings)
     lines = [
         f"## Aedificatoria: {verdict(findings).upper()}",
         "",
         (
-            f"Base `{base_commit[:12]}` — {len(changed)} files (+{added}/-{deleted}); "
+            f"Base `{base_commit[:12]}` — {files} files (+{added}/-{deleted}); "
             f"{totals['error']} errors, {totals['warn']} warnings, {totals['info']} info"
         ),
         "",

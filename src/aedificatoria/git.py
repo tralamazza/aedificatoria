@@ -76,6 +76,21 @@ def commit_exists(repo: Path, ref: str) -> bool:
     return proc.returncode == 0
 
 
+def _read_commit_file(repo: Path, commit: str, path: str, *, max_bytes: int) -> bytes | None:
+    entry = _git(repo, "ls-tree", "--full-tree", "-l", "-z", commit, "--", f":(literal){path}").stdout
+    if not entry:
+        return None
+    metadata, _, _ = entry.partition(b"\t")
+    mode, kind, object_id, size = metadata.split()
+    if kind != b"blob" or mode not in {b"100644", b"100755"}:
+        raise GitError(f"{path} at {commit[:12]} must be a regular file (not a symlink)")
+    if not size.isdigit():
+        raise GitError(f"{path} at {commit[:12]}: blob size unavailable")
+    if int(size) > max_bytes:
+        raise GitError(f"{path} at {commit[:12]} exceeds {max_bytes} bytes")
+    return _git(repo, "cat-file", "blob", object_id.decode("ascii")).stdout
+
+
 def remote_url(repo: Path, name: str = "origin") -> str:
     proc = _git(repo, "remote", "get-url", name, check=False)
     return os.fsdecode(proc.stdout).strip() if proc.returncode == 0 else ""

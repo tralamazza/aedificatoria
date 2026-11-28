@@ -7,6 +7,10 @@ commit materialized into a temporary tree. `--staged` compares the index instead
 It exits `2` on errors and `0` on warnings unless strict mode is enabled. No LLM
 calls, no network, no source mutation.
 
+Unless `--base` is explicit, the comparison revision comes from the repository
+config committed at `HEAD`, not from the working tree or index being checked.
+Use `--base` to try a new revision before committing the policy change.
+
 ## Install
 
 Requires Python 3.11+ and Git.
@@ -128,6 +132,7 @@ stdout.
 | `baseline` | error | Metric growth beyond caps, removed/changed public symbols, removed tests, assertion/case drop. | Restore compatibility/tests; refresh metric caps with an accepted ADR. |
 | `test-tampering` | error | Deleted tests/assertions, new `skip`/`xfail`/`.only`. | Restore the test. |
 | `syntax-error` | error | A changed Python/Rust/JS/TS/C/C++ file newly fails to parse (base-invalid files ignored). | Fix the syntax error. |
+| `cargo-manifest` | error | An eligible Cargo manifest cannot be read or parsed, or its explicit library target is invalid. | Fix `Cargo.toml` or restore the declared library root. |
 | `test-config` | warn/error | Test configuration changed/deleted. | Restore; keep the verifier stable. |
 | `import-cycle` | error | New package-level cycle. | Remove the edge. |
 | `forbidden-edge` | error | New `[[aed.forbidden_edges]]` edge. | Remove the edge. |
@@ -200,7 +205,16 @@ The baseline stores per-function complexity, public API signatures (including
 resolved Python `__init__.py` re-exports), external dependencies, package edges,
 per-test assertion counts, and parameterized test-case counts. Growth is
 ratcheted against it; removals and assertion/case drops are always errors.
-Renames look like a removal plus an addition and require a refresh.
+Renames of file-keyed metrics look like a removal plus an addition and may
+require a refresh.
+
+Schema v4 records dependencies as `language:module`. Rust library API is keyed
+by Cargo package and library name plus the qualified Rust symbol, not by its
+declaration or impl file. Without a unique Cargo identity, the crate root path
+distinguishes library targets. Older snapshots remain readable: the ratchet
+uses their unqualified dependency names and original per-file Rust scanner
+until refreshed. Live diffs always use the current scanner.
+`aed init --baseline` creates a missing snapshot but never refreshes an existing one.
 
 ## History audit
 
@@ -357,7 +371,16 @@ findings from `cargo metadata --no-deps --offline`.
 - Complexity is a branch-count heuristic.
 - Cycles are package-level (Python top-level packages, Rust crates, JS/TS npm
   packages, C/C++ directory components), not intra-package.
-- Baseline keys use file plus symbol/function name; renames require a refresh.
+- Most baseline metrics use file plus symbol/function name. Named Rust
+  libraries use stable crate and module paths for API only.
+- Rust library API checks resolve explicit local imports and Cargo `[lib].path`.
+  Recognized binary roots are excluded from library discovery; standalone
+  analysis can still see build scripts. Symlinked and oversized manifests are
+  skipped without reading them; conventional roots still get API coverage.
+  Unreadable or malformed manifests and invalid explicit library targets block
+  candidate analysis and prevent a baseline refresh. An existing library file
+  excluded from the scanner's inventory is not a missing target. Wildcard imports
+  and `#[path]` module attributes are not resolved.
 - History uses current config, does not re-evaluate historical ADRs, and `--all`
   does not recover squashed internals.
 - GitHub/GitLab fallback modes are opt-in, non-hermetic, and require `gh`/`glab`.

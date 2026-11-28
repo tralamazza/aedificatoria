@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from aedificatoria import cfamily
 from aedificatoria.checks import run_checks as run_all_checks
 from aedificatoria.config import Config
@@ -102,6 +104,55 @@ def test_c_public_api_break(repo: Path, commit, write):
 
     findings = evaluate(repo, Config())
     assert any(item.rule == "public-api" and item.severity == "error" for item in findings)
+
+
+@pytest.mark.parametrize(
+    ("path", "source"),
+    [
+        ("include/api.h", "struct Packet { int x; char y; } packet;\n"),
+        (
+            "include/api.h",
+            "extern struct Packet { int x; char y; } packet;\n"
+            "struct Packet;\n"
+            "extern struct Packet *other;\n",
+        ),
+        (
+            "include/api.hpp",
+            "namespace api {\n"
+            "extern class Packet { public: int x; char y; } packet;\n"
+            "class Packet;\n"
+            "extern class Packet *other;\n"
+            "}\n",
+        ),
+    ],
+)
+def test_record_defined_with_variable_field_reorder_is_abi_break(repo, commit, write, path, source):
+    write(repo, path, source)
+    commit(repo)
+    write(repo, path, source.replace("int x; char y;", "char y; int x;"))
+
+    findings = evaluate(repo)
+    assert [
+        (item.rule, item.severity) for item in findings if item.rule in {"abi", "public-api"}
+    ] == [("abi", "error")]
+
+
+def test_abi_surface_ignores_record_type_references_in_variable_declarations():
+    assert cfamily.abi_surface("include/api.h", "extern struct Opaque *ptr;\n") == {}
+
+
+def test_enum_defined_with_variable_underlying_type_change_is_abi_break(repo, commit, write):
+    path = "include/api.hpp"
+    source = "namespace api { extern enum class Color : long { RED } color; }\n"
+    write(repo, path, source)
+    commit(repo)
+    write(repo, path, source.replace(": long", ": short"))
+
+    assert [
+        (item.rule, item.severity, item.path)
+        for item in evaluate(repo)
+        if item.rule in {"abi", "public-api"}
+    ] == [("abi", "error", path)]
 
 
 def test_cpp_test_assertion_removal(repo: Path, commit, write):

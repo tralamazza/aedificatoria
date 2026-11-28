@@ -15,6 +15,9 @@ class ConfigError(ValueError):
     pass
 
 
+_MAX_CONFIG_BYTES = 1024 * 1024
+
+
 _DEFAULT_EXCLUDES = (
     ".git/**",
     ".venv/**",
@@ -361,11 +364,19 @@ def load_config(repo: Path, path: str | Path | None = None) -> Config:
     if candidate.is_symlink():
         raise ConfigError(f"configuration must not be a symlink: {path or 'aed.toml'}")
     try:
-        if candidate.stat().st_size > 1024 * 1024:
+        if candidate.stat().st_size > _MAX_CONFIG_BYTES:
             raise ConfigError("configuration exceeds 1 MiB")
-        raw = tomllib.loads(candidate.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        data = candidate.read_bytes()
+    except OSError as exc:
         raise ConfigError(f"could not read {path or 'aed.toml'}: {exc}") from exc
+    return _parse_config(data, str(path or "aed.toml"))
+
+
+def _parse_config(data: bytes, source: str) -> Config:
+    try:
+        raw = tomllib.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        raise ConfigError(f"could not read {source}: {exc}") from exc
     aed: dict[str, Any] = raw.get("aed", {})
     thresholds: dict[str, Any] = raw.get("thresholds", {})
 

@@ -115,6 +115,43 @@ def test_rust_struct_field_and_enum_variant_api(repo: Path, commit, write):
     assert "C::Blue" in evidence
 
 
+def test_rust_union_and_named_fields_api(repo: Path, commit, write):
+    source = """\
+pub union Bits {
+    pub word: u32,
+    pub bytes: [u8; 4],
+    hidden: u8,
+}
+pub union Scratch { pub byte: u8 }
+union Internal { pub byte: u8 }
+"""
+    assert rust.public_api(rust.parse_text("src/lib.rs", source)) == {
+        "Bits": "union:",
+        "Bits::word": "field:u32",
+        "Bits::bytes": "field:[u8;4]",
+        "Scratch": "union:",
+        "Scratch::byte": "field:u8",
+    }
+    write(repo, "src/lib.rs", source)
+    commit(repo)
+    write(
+        repo,
+        "src/lib.rs",
+        source.replace("pub word", "word")
+        .replace("[u8; 4]", "[u8; 8]")
+        .replace("pub union Scratch", "union Scratch")
+        .replace("hidden: u8", "hidden: u16"),
+    )
+
+    findings = [item for item in evaluate(repo) if item.rule == "public-api"]
+    assert len(findings) == 1
+    assert findings[0].path == "src/lib.rs"
+    assert "removed: crate[@src/lib.rs]::Bits::word, " in findings[0].evidence
+    assert "crate[@src/lib.rs]::Scratch, crate[@src/lib.rs]::Scratch::byte" in findings[0].evidence
+    assert "Bits::bytes: field:[u8;4] -> field:[u8;8]" in findings[0].evidence
+    assert "hidden" not in findings[0].evidence
+
+
 def test_rust_imports_skip_internal_and_expand_groups():
     tree = rust.parse_text(
         "src/lib.rs",
@@ -146,6 +183,78 @@ def test_rust_public_api_break(repo: Path, commit, write):
 
     findings = evaluate(repo, Config())
     assert any(item.rule == "public-api" and item.severity == "error" for item in findings)
+
+
+def test_rust_cross_file_inherent_impl_break(repo: Path, commit, write):
+    write(repo, "Cargo.toml", cargo("app"))
+    write(repo, "src/lib.rs", "pub struct Client;\npub mod types;\nmod methods;\n")
+    write(repo, "src/types.rs", "pub struct Request<T>(T);\n")
+    methods = """\
+use crate::{Client as Imported};
+mod nested;
+impl Imported { pub fn request(&self) {} }
+impl crate::types::Request<i32> { pub fn fetch(&self) {} }
+type Local = crate::types::Request<i32>;
+impl Local { pub fn retry(&self) {} }
+"""
+    nested = "use super::Imported;\nimpl Imported { pub fn cancel(&self) {} }\n"
+    write(repo, "src/methods/mod.rs", methods)
+    write(repo, "src/methods/nested.rs", nested)
+    commit(repo)
+    write(repo, "src/methods/mod.rs", methods.replace("(&self)", "(&self, _: i32)"))
+    write(repo, "src/methods/nested.rs", nested.replace("pub fn", "fn"))
+
+    findings = {item.path: item.evidence for item in evaluate(repo) if item.rule == "public-api"}
+    assert set(findings) == {"src/lib.rs", "src/types.rs"}
+    assert "Client::request" in findings["src/lib.rs"]
+    assert "Client::cancel" in findings["src/lib.rs"]
+    assert "Request::fetch" in findings["src/types.rs"]
+    assert "Request::retry" in findings["src/types.rs"]
+
+
+def test_rust_shared_receiver_module_does_not_merge_crate_target_methods(repo: Path, commit, write):
+    write(repo, "Cargo.toml", cargo("app"))
+    library = "pub mod types;\nimpl types::Client { pub fn request(&self) -> u32 { 0 } }\n"
+    write(repo, "src/lib.rs", library)
+    write(
+        repo,
+        "src/main.rs",
+        "mod types;\nimpl types::Client { pub fn request(&self) -> u8 { 0 } }\nfn main() {}\n",
+    )
+    write(repo, "src/types.rs", "pub struct Client;\n")
+    commit(repo)
+    write(repo, "src/lib.rs", library.replace("u32", "u16"))
+
+    findings = [item for item in evaluate(repo, Config(cargo_advisory=False)) if item.rule == "public-api"]
+    assert len(findings) == 1
+    assert findings[0].path == "src/types.rs"
+    assert "crate[app/app]::types::Client::request: fn:(&self)->u32 -> fn:(&self)->u16" in findings[0].evidence
+    assert "src/main.rs" not in findings[0].evidence
+
+
+def test_rust_private_inherent_impl_lookalikes_are_not_api(repo: Path, commit, write):
+    write(repo, "crates/other/Cargo.toml", cargo("other"))
+    write(repo, "crates/other/src/lib.rs", "pub struct Client;\npub struct Internal;\n")
+    write(repo, "crates/app/Cargo.toml", cargo("app"))
+    write(
+        repo,
+        "crates/app/src/lib.rs",
+        "pub struct Client;\nmod methods;\nmod sealed { pub(crate) struct Internal; }\n",
+    )
+    methods = """\
+struct Client;
+impl Client { pub fn local(&self) {} }
+use super::sealed::Internal as Imported;
+impl Imported { pub fn internal(&self) {} }
+pub struct Internal;
+impl super::sealed::Internal { pub fn qualified(&self) {} }
+"""
+    method_file = "crates/app/src/methods.rs"
+    write(repo, method_file, methods)
+    commit(repo)
+    write(repo, method_file, methods.replace("(&self)", "(&self, _: i32)"))
+
+    assert "public-api" not in rules(evaluate(repo))
 
 
 def test_rust_parameter_rename_is_not_api_break(repo: Path, commit, write):
@@ -395,6 +504,10 @@ impl Hidden { pub fn hide(&self) {} }
 pub trait Visible { fn show(&self); }
 pub struct Public;
 impl Public { pub fn show(&self) {} }
+mod methods {
+    use super::Public as Alias;
+    impl Alias { pub fn extra(&self) {} }
+}
 """
     tree = rust.parse_text("src/lib.rs", source)
     assert tree is not None
@@ -405,6 +518,7 @@ impl Public { pub fn show(&self) {} }
     assert "Visible" in api
     assert "Visible::show" in api
     assert "Public::show" in api
+    assert "Public::extra" in api
 
 
 def test_rust_comment_does_not_hide_test_attribute():
