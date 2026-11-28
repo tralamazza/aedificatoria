@@ -374,6 +374,9 @@ findings from `cargo metadata --no-deps --offline`.
 - Most baseline metrics use file plus symbol/function name. Named Rust
   libraries use stable crate and module paths for API only.
 - Rust library API checks resolve explicit local imports and Cargo `[lib].path`.
+  Explicit library roots can use any filename. Rust API globs also match the
+  root's filename with its extension replaced by `.rs`; excludes and
+  diagnostics use the actual path.
   Recognized binary roots are excluded from library discovery; standalone
   analysis can still see build scripts. Symlinked and oversized manifests are
   skipped without reading them; conventional roots still get API coverage.

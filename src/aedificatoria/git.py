@@ -519,8 +519,10 @@ _SKIP_DIRS = {
 }
 
 
-def _source_file(root: Path, rel: str, config: Config, extensions: tuple[str, ...]) -> bool:
-    if not rel.endswith(extensions) or config.is_excluded(rel):
+def _source_file(
+    root: Path, rel: str, config: Config, extensions: tuple[str, ...] | None = None
+) -> bool:
+    if (extensions is not None and not rel.endswith(extensions)) or config.is_excluded(rel):
         return False
     if any(part in _SKIP_DIRS for part in Path(rel).parts[:-1]):
         return False

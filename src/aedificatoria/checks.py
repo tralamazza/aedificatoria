@@ -696,22 +696,20 @@ def _file_api_finding(
 def _rust_api_findings(
     ctx: Context, files: list[ChangedFile], valid_adrs: list[ChangedFile]
 ) -> list[Finding]:
-    if not any(
-        path.endswith(rust.EXTENSIONS) or Path(path).name == "Cargo.toml"
-        for item in files for path in (item.base_path, item.path)
-    ):
-        return []
+    paths = {path for item in files for path in (item.base_path, item.path)}
     # An invalid comparison manifest has no reliable previous API. A repair
     # still checks the valid candidate and any existing baseline.
-    base = rust._project_api(ctx.base_dir, ctx.config, strict_manifests=False)
-    head = rust._api_lookup(rust._project_api(ctx.repo, ctx.config))
+    base = rust._project_api(
+        ctx.base_dir, ctx.config, strict_manifests=False, changed_paths=paths
+    )
+    head = rust._api_lookup(rust._project_api(ctx.repo, ctx.config, changed_paths=paths) or {})
     renames = {
         item.base_path: item.path
         for item in files
-        if item.status == "R" and languages.same_language(item.base_path, item.path)
+        if item.status == "R"
     }
     findings: list[Finding] = []
-    for old_path, base_surface in sorted(base.items()):
+    for old_path, base_surface in sorted((base or {}).items()):
         path = renames.get(old_path, old_path)
         head_surface = rust._matching_api(base_surface, old_path, head, renames)
         if base_surface != head_surface:

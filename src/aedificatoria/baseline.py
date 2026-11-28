@@ -116,6 +116,7 @@ def _finish(
 
 
 def _copy_data(previous: dict[str, Any]) -> dict[str, Any]:
+    alternate_paths = _alternate_rust_paths(previous)
     return {
         "version": VERSION,
         "complexity": {key: dict(value) for key, value in _mapping(previous.get("complexity")).items()},
@@ -124,6 +125,7 @@ def _copy_data(previous: dict[str, Any]) -> dict[str, Any]:
         "edges": list(previous.get("edges") or []),
         "tests": {key: dict(value) for key, value in _mapping(previous.get("tests")).items()},
         "test_cases": {key: dict(value) for key, value in _mapping(previous.get("test_cases")).items()},
+        **({"rust_api_paths": sorted(alternate_paths)} if alternate_paths else {}),
     }
 
 
@@ -142,13 +144,30 @@ def _refresh_initializers(root: Path, config: Config, data: dict[str, Any]) -> N
         _collect_file(root, rel, config, data)
 
 
-def _refresh_rust_api(
-    root: Path, config: Config, data: dict[str, Any], *, legacy: bool = False
-) -> None:
-    data["api"] = {
-        rel: surface for rel, surface in data["api"].items() if not rel.endswith(rust.EXTENSIONS)
-    }
-    data["api"].update(rust._project_api(root, config, legacy=legacy))
+def _alternate_rust_paths(data: dict[str, Any]) -> set[str]:
+    paths = data.get("rust_api_paths")
+    return {path for path in paths if isinstance(path, str)} if isinstance(paths, list) else set()
+
+
+def _replace_rust_api(data: dict[str, Any], surfaces: dict[str, dict[str, str]]) -> None:
+    api = data["api"]
+    for rel in tuple(api):
+        if rel.endswith(rust.EXTENSIONS):
+            del api[rel]
+    for rel in _alternate_rust_paths(data):
+        symbols = api.get(rel, {})
+        remaining = {name: sig for name, sig in symbols.items() if not rust._is_crate_symbol(name)}
+        if remaining:
+            api[rel] = remaining
+        else:
+            api.pop(rel, None)
+    alternate_paths = sorted(rel for rel in surfaces if not rel.endswith(rust.EXTENSIONS))
+    if alternate_paths:
+        data["rust_api_paths"] = alternate_paths
+    else:
+        data.pop("rust_api_paths", None)
+    for rel, surface in surfaces.items():
+        api.setdefault(rel, {}).update(surface)
 
 
 def update(
@@ -164,23 +183,21 @@ def update(
     if not preserve_index:
         jsts._clear_index_cache()
     changed_python = False
-    changed_rust = previous.get("version") in _LEGACY_VERSIONS
+    changed_paths: set[str] = set()
     for _status, old_path, new_path in changes:
         _drop_file(data, old_path)
         _drop_file(data, new_path)
         if any(path and path.endswith(".py") for path in (old_path, new_path)):
             changed_python = True
-        if any(
-            path and (path.endswith(rust.EXTENSIONS) or Path(path).name == "Cargo.toml")
-            for path in (old_path, new_path)
-        ):
-            changed_rust = True
+        changed_paths.update(path for path in (old_path, new_path) if path is not None)
         if new_path is not None:
             _collect_file(root, new_path, config, data)
     if changed_python:
         _refresh_initializers(root, config, data)
-    if changed_rust:
-        _refresh_rust_api(root, config, data)
+    legacy = previous.get("version") in _LEGACY_VERSIONS
+    surfaces = rust._project_api(root, config, changed_paths=None if legacy else changed_paths)
+    if surfaces is not None:
+        _replace_rust_api(data, surfaces)
     return _finish(root, config, data, preserve_index=preserve_index)
 
 
@@ -212,8 +229,8 @@ def _collect(
     sources = _source_files(root, config)
     for rel in sources:
         _collect_file(root, rel, config, data)
-    if any(rel.endswith(rust.EXTENSIONS) or Path(rel).name == "Cargo.toml" for rel in sources):
-        _refresh_rust_api(root, config, data, legacy=legacy_rust_api)
+    if any(rust._rust_api_path(rel) for rel in sources):
+        _replace_rust_api(data, rust._project_api(root, config, legacy=legacy_rust_api) or {})
     return _finish(root, config, data, preserve_index=preserve_index)
 
 
@@ -318,20 +335,23 @@ def _api_symbols(value: object) -> dict[str, str]:
     return {}
 
 
-def _rust_api_lookup(api: dict[str, Any]) -> dict[tuple[str, str], str]:
+def _rust_api_lookup(data: dict[str, Any], api: dict[str, Any]) -> dict[tuple[str, str], str]:
+    alternates = _alternate_rust_paths(data)
     return rust._api_lookup({
-        path: _api_symbols(symbols) for path, symbols in api.items() if path.endswith(rust.EXTENSIONS)
+        rel: _api_symbols(symbols) for rel, symbols in api.items()
+        if rel.endswith(rust.EXTENSIONS) or rel in alternates
     })
 
 
 def _api_findings(baseline: dict[str, Any], head: dict[str, Any], config: Config) -> list[Finding]:
     base_map = _mapping(baseline.get("api"))
     head_map = _mapping(head.get("api"))
-    rust_head = _rust_api_lookup(head_map)
+    rust_head = _rust_api_lookup(head, head_map)
+    alternates = _alternate_rust_paths(baseline)
     findings: list[Finding] = []
     for file, symbols in base_map.items():
         base_symbols = _api_symbols(symbols)
-        if file.endswith(rust.EXTENSIONS):
+        if file.endswith(rust.EXTENSIONS) or file in alternates:
             head_symbols = rust._matching_api(base_symbols, file, rust_head)
         else:
             head_symbols = _api_symbols(head_map.get(file))

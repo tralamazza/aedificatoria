@@ -386,12 +386,13 @@ def test_rust_module_move_preserves_api_but_module_rename_breaks_it(repo: Path, 
     )
 
 
-def test_rust_custom_library_target_protects_cross_file_api(repo: Path, commit, write):
+@pytest.mark.parametrize("source", ["src/core.rs", "src/core.txt", "src/core"])
+def test_rust_custom_library_target_protects_cross_file_api(repo: Path, commit, write, source):
     write(
         repo, "Cargo.toml",
-        '[package]\nname = "app"\nversion = "0.1.0"\n[lib]\nname = "sdk"\npath = "src/core.rs"\n',
+        f'[package]\nname = "app"\nversion = "0.1.0"\n[lib]\nname = "sdk"\npath = "{source}"\n',
     )
-    write(repo, "src/core.rs", "pub struct Client;\nmod methods;\n")
+    write(repo, source, "pub struct Client;\nmod methods;\n")
     write(repo, "src/lib.rs", "pub struct Unused;\n")
     write(repo, "src/methods.rs", "use crate::Client;\nimpl Client { pub fn go(&self) {} }\n")
     config = Config(cargo_advisory=False)
@@ -399,7 +400,7 @@ def test_rust_custom_library_target_protects_cross_file_api(repo: Path, commit, 
     commit(repo)
 
     assert baseline.collect(repo, config)["api"] == {
-        "src/core.rs": {
+        source: {
             "crate[app/sdk]::Client": "struct:",
             "crate[app/sdk]::Client::go": "fn:(&self)",
         },
@@ -407,13 +408,52 @@ def test_rust_custom_library_target_protects_cross_file_api(repo: Path, commit, 
     write(repo, "src/methods.rs", "use crate::Client;\nimpl Client { fn go(&self) {} }\n")
     findings = evaluate(repo, config)
     assert any(
-        item.rule == "public-api" and item.path == "src/core.rs" and "Client::go" in item.evidence
+        item.rule == "public-api" and item.path == source and "Client::go" in item.evidence
         for item in findings
     )
     assert any(
         item.rule == "baseline" and "`crate[app/sdk]::Client::go` removed" in item.message
         for item in findings
     )
+
+
+def test_nonstandard_rust_root_edit_refreshes_api_without_module_edits(repo: Path, commit, write):
+    root = "src/core.txt"
+    write(repo, "Cargo.toml", f'[package]\nname = "app"\nversion = "0.1.0"\n[lib]\npath = "{root}"\n')
+    write(repo, root, "pub mod api;\npub struct Client;\n")
+    write(repo, "src/api.rs", "pub struct Response;\n")
+    write(repo, "src/unrelated.txt", "pub struct Unrelated;\n")
+    config = Config(cargo_advisory=False)
+    before = baseline.collect(repo, config)
+    assert before["api"] == {
+        root: {"crate[app/app]::Client": "struct:"},
+        "src/api.rs": {"crate[app/app]::api::Response": "struct:"},
+    }
+    commit(repo)
+
+    write(repo, root, "pub struct Client;\n")
+    findings = evaluate(repo, config)
+    assert any(
+        item.rule == "public-api" and item.path == "src/api.rs" and "api::Response" in item.evidence
+        for item in findings
+    )
+    after = baseline.update(before, repo, config, [("M", root, root)])
+    assert after == baseline.collect(repo, config)
+    assert after["api"] == {root: {"crate[app/app]::Client": "struct:"}}
+
+
+@pytest.mark.parametrize(("before", "after"), [("txt", "rs"), ("rs", "txt")])
+def test_rust_root_extension_change_preserves_baseline_identity(repo: Path, commit, write, before, after):
+    manifest = '[package]\nname = "app"\nversion = "0.1.0"\n[lib]\npath = "src/core.{}"\n'
+    write(repo, "Cargo.toml", manifest.format(before))
+    source = write(repo, f"src/core.{before}", "pub struct Client;\n")
+    config = Config(cargo_advisory=False)
+    snapshot(repo, config)
+    commit(repo)
+
+    write(repo, "Cargo.toml", manifest.format(after))
+    source.rename(repo / f"src/core.{after}")
+    assert verdict(evaluate(repo, config)) == "allow"
 
 
 def test_symlinked_cargo_manifest_keeps_conventional_rust_api(repo: Path, commit, write, capsys):
@@ -489,13 +529,14 @@ def test_malformed_cargo_manifest_blocks_without_overwriting_baseline(
     assert json.loads(capsys.readouterr().out)["verdict"] == "allow"
 
 
-def test_explicit_cargo_library_can_be_excluded_from_analysis(repo: Path, commit, write):
+@pytest.mark.parametrize("source", ["src/lib.rs", "src/core.txt"])
+def test_explicit_cargo_library_can_be_excluded_from_analysis(repo: Path, commit, write, source):
     write(
         repo, "Cargo.toml",
-        '[package]\nname = "app"\nversion = "0.1.0"\n[lib]\npath = "src/lib.rs"\n',
+        f'[package]\nname = "app"\nversion = "0.1.0"\n[lib]\npath = "{source}"\n',
     )
-    write(repo, "aed.toml", '[aed]\nexclude = ["src/lib.rs"]\ncargo_advisory = false\n')
-    write(repo, "src/lib.rs", "pub struct Client;\n")
+    write(repo, "aed.toml", f'[aed]\nexclude = ["{source}"]\ncargo_advisory = false\n')
+    write(repo, source, "pub struct Client;\n")
     commit(repo)
 
     assert main(["baseline", "--path", str(repo)]) == 0

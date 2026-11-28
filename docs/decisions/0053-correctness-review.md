@@ -30,10 +30,14 @@ in ABI, dependency, baseline, and history analysis.
   manifest metadata is ineligible. A candidate manifest read, parse, or explicit
   library target error blocks analysis and baseline refresh rather than erasing
   its API. Existing library files intentionally excluded from analysis are not
-  missing targets.
+  missing targets. Discover explicit library roots by filename even without a
+  `.rs` extension, and record alternate API paths in the v4 snapshot when needed.
   Wildcard imports and `#[path]` module attributes are not resolved. Compare
   old Rust snapshots with the old per-file projection until refreshed; use the
   new scanner for live diffs.
+- Share bounded, process-local Rust syntax-tree and Cargo TOML caches across
+  analysis passes. Only cache small inputs by exact text; do not cache repository
+  inventories or the result of checking whether a target exists.
 - Check structural C/C++ layouts for definitions alongside variables and use the
   same overload compatibility rule for diffs and the baseline.
 - Qualify dependency identities by language in baseline schema v4; read older

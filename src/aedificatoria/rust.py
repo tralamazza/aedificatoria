@@ -14,6 +14,7 @@ import tomllib
 from collections import Counter
 from collections.abc import Iterator
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 
 import tree_sitter_rust
@@ -66,6 +67,7 @@ _LOGICAL = frozenset({"&&", "||"})
 _TEST_ATTRS = frozenset({"test", "rstest", "test_case"})
 
 _PARSER = Parser(Language(tree_sitter_rust.language()))
+_CACHE_TEXT_LIMIT = 32 * 1024  # Characters; larger inputs are parsed without retaining them.
 
 
 @dataclass(frozen=True)
@@ -74,16 +76,36 @@ class RustFile:
     path: str
 
 
+def _parse_uncached(text: str) -> Tree:
+    return _PARSER.parse(text.encode("utf-8"))
+
+
+_parse_cached = lru_cache(maxsize=256)(_parse_uncached)
+
+
+def _parse_tree(text: str) -> Tree:
+    return _parse_cached(text) if len(text) <= _CACHE_TEXT_LIMIT else _parse_uncached(text)
+
+
+@lru_cache(maxsize=256)
+def _manifest_cached(text: str) -> dict:
+    return tomllib.loads(text)
+
+
+def _manifest_data(text: str) -> dict:
+    return _manifest_cached(text) if len(text) <= _CACHE_TEXT_LIMIT else tomllib.loads(text)
+
+
 def parse_text(_path: str, text: str | None) -> RustFile | None:
     if text is None:
         return None
-    return RustFile(_PARSER.parse(text.encode("utf-8")), _path)
+    return RustFile(_parse_tree(text), _path)
 
 
 def syntax_error(text: str | None) -> tuple[int, str, str] | None:
     if text is None:
         return None
-    return tree_sitter_error(_PARSER.parse(text.encode("utf-8")), text)
+    return tree_sitter_error(_parse_tree(text), text)
 
 
 def _field(node: Node | None, name: str) -> Node | None:
@@ -505,11 +527,9 @@ def _require_library_file(root: Path, manifest: str, path: str, rel: str) -> Non
         raise _CargoManifestError(manifest, f"[lib].path {path!r} does not name an existing file")
 
 
-def _cargo_library(
-    root: Path, manifest: str, files: dict[str, RustFile]
-) -> tuple[str, str] | None:
+def _cargo_library(root: Path, manifest: str) -> tuple[str, str] | None:
     try:
-        data = tomllib.loads(read_text(root, manifest))
+        data = _manifest_data(read_text(root, manifest))
     except (OSError, ValueError) as exc:
         raise _CargoManifestError(manifest, f"could not read Cargo manifest: {exc}") from exc
     library = data.get("lib")
@@ -526,17 +546,14 @@ def _cargo_library(
     path = _library_string(fields, "path", "src/lib.rs", manifest)
     target = _library_string(fields, "name", name.replace("-", "_"), manifest)
     rel = posixpath.normpath(posixpath.join(posixpath.dirname(manifest), path))
-    if library is not None and rel not in files:
-        # The source may exist but be excluded from the scanner's inventory.
+    if library is not None:
         _require_library_file(root, manifest, path, rel)
     return rel, f"{name}/{target}"
 
 
-def _library_candidate(
-    root: Path, manifest: str, files: dict[str, RustFile], *, strict: bool
-) -> tuple[str, str] | None:
+def _library_candidate(root: Path, manifest: str, *, strict: bool) -> tuple[str, str] | None:
     try:
-        return _cargo_library(root, manifest, files)
+        return _cargo_library(root, manifest)
     except _CargoManifestError:
         if strict:
             raise
@@ -544,15 +561,9 @@ def _library_candidate(
 
 
 def _library_roots(
-    root: Path, files: dict[str, RustFile], manifests: list[str], *, strict: bool
+    files: dict[str, RustFile], manifests: list[str], targets: list[tuple[str, str]]
 ) -> list[tuple[str, str]]:
-    candidates = [
-        (rel, identity)
-        for manifest in manifests
-        if (library := _library_candidate(root, manifest, files, strict=strict)) is not None
-        for rel, identity in (library,)
-        if rel in files
-    ]
+    candidates = [(rel, identity) for rel, identity in targets if rel in files]
     counts = Counter(identity for _, identity in candidates)
     conventional = {
         posixpath.join(posixpath.dirname(manifest), "src/lib.rs") for manifest in manifests
@@ -588,20 +599,55 @@ def _standalone_api_source(rel: str, files: dict[str, RustFile], manifest_dirs: 
     )
 
 
-def _project_api(
-    root: Path, config: Config, *, legacy: bool = False, strict_manifests: bool = True
-) -> dict[str, dict[str, str]]:
-    """Collect library API by Cargo identity and Rust module path."""
-    paths = tracked_files(root)
-    sources = [rel for rel in paths if _source_file(root, rel, config, EXTENSIONS)]
-    if legacy:
-        return _legacy_project_api(root, config, sources)
-    files = {
+def _rust_api_path(path: str) -> bool:
+    return path.endswith(EXTENSIONS) or posixpath.basename(path) == "Cargo.toml"
+
+
+def _library_targets(
+    root: Path, config: Config, paths: list[str], *, strict: bool
+) -> tuple[list[str], list[tuple[str, str]]]:
+    manifests = [
+        rel for rel in paths
+        if posixpath.basename(rel) == "Cargo.toml" and _manifest_source(root, rel, config)
+    ]
+    targets = [
+        target for rel in manifests
+        if (target := _library_candidate(root, rel, strict=strict)) is not None
+    ]
+    return manifests, targets
+
+
+def _read_project_sources(
+    root: Path, config: Config, paths: list[str], roots: set[str]
+) -> dict[str, RustFile]:
+    return {
         rel: tree
-        for rel in sources
-        if (tree := _read_source(root, rel)) is not None
+        for rel in paths
+        if (rel.endswith(EXTENSIONS) or rel in roots)
+        and _source_file(root, rel, config)
+        and (tree := _read_source(root, rel)) is not None
     }
-    return _library_api(root, config, paths, files, strict=strict_manifests)
+
+
+def _project_api(
+    root: Path, config: Config, *, legacy: bool = False, strict_manifests: bool = True,
+    changed_paths: set[str] | None = None,
+) -> dict[str, dict[str, str]] | None:
+    """Collect library API, or return None when the supplied changes cannot affect it."""
+    if changed_paths is not None and not changed_paths:
+        return None
+    paths = tracked_files(root)
+    if legacy:
+        sources = [rel for rel in paths if _source_file(root, rel, config, EXTENSIONS)]
+        return _legacy_project_api(root, config, sources)
+    manifests, targets = _library_targets(root, config, paths, strict=strict_manifests)
+    roots = {rel for rel, _ in targets}
+    if changed_paths is not None and roots.isdisjoint(changed_paths) and not any(
+        _rust_api_path(rel) for rel in changed_paths
+    ):
+        return None
+    files = _read_project_sources(root, config, paths, roots)
+    return _library_api(config, files, manifests, targets)
 
 
 def _manifest_source(root: Path, rel: str, config: Config) -> bool:
@@ -612,16 +658,28 @@ def _manifest_source(root: Path, rel: str, config: Config) -> bool:
     )
 
 
+def _is_library_api_path(config: Config, rel: str) -> bool:
+    if config.is_api(rel):
+        return True
+    # Apply Rust API globs to explicit roots with alternate extensions as well.
+    return (
+        not rel.endswith(EXTENSIONS)
+        and not config.is_test(rel)
+        and config.is_api(posixpath.splitext(rel)[0] + ".rs")
+    )
+
+
+def _is_crate_symbol(symbol: str) -> bool:
+    return symbol.startswith("crate[")
+
+
 def _library_api(
-    root: Path, config: Config, paths: list[str], files: dict[str, RustFile], *, strict: bool
+    config: Config, files: dict[str, RustFile], manifests: list[str],
+    targets: list[tuple[str, str]],
 ) -> dict[str, dict[str, str]]:
-    manifests = [
-        rel for rel in paths
-        if posixpath.basename(rel) == "Cargo.toml" and _manifest_source(root, rel, config)
-    ]
     manifest_dirs = {Path(rel).parent for rel in manifests}
     surfaces: dict[str, dict[str, str]] = {}
-    for rel, identity in _library_roots(root, files, manifests, strict=strict):
+    for rel, identity in _library_roots(files, manifests, targets):
         _crate_api(_api_modules(files[rel], files), surfaces, (f"crate[{identity}]",))
     # Files outside recognized source trees retain standalone API analysis.
     for rel, tree in files.items():
@@ -630,14 +688,14 @@ def _library_api(
     return {
         rel: surface
         for rel, surface in surfaces.items()
-        if surface and config.is_api(rel) and not config.is_metric_excluded(rel)
+        if surface and _is_library_api_path(config, rel) and not config.is_metric_excluded(rel)
     }
 
 
 def _api_identity(
     path: str, symbol: str, renames: dict[str, str] | None = None
 ) -> tuple[str, str]:
-    if not symbol.startswith("crate["):
+    if not _is_crate_symbol(symbol):
         return (renames.get(path, path) if renames else path), symbol
     if renames and symbol.startswith("crate[@"):
         owner, _, member = symbol.removeprefix("crate[@").partition("]::")
@@ -879,7 +937,7 @@ def _read_manifest(root: Path, rel: str) -> tuple[str, dict[str, tuple[str, int]
     except (OSError, UnicodeDecodeError, ConfinedPathError):
         return "", {}
     try:
-        data = tomllib.loads(text)
+        data = _manifest_data(text)
     except tomllib.TOMLDecodeError:
         data = {}
     name = ""
