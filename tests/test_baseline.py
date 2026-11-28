@@ -643,6 +643,22 @@ def test_manifest_activation_checks_unchanged_invalid_root(repo: Path, commit, w
     assert any(item.rule == "syntax-error" and item.path == root for item in findings)
 
 
+def test_manifest_activation_reports_edited_root_syntax_error(repo: Path, commit, write):
+    root = "src/core.py"
+    write(repo, "Cargo.toml", '[package]\nname = "app"\nversion = "0.1.0"\n')
+    write(repo, root, "pub struct Ok;\n")
+    commit(repo)
+
+    write(
+        repo,
+        "Cargo.toml",
+        f'[package]\nname = "app"\nversion = "0.1.0"\n[lib]\npath = "{root}"\n',
+    )
+    write(repo, root, "pub fn broken(\n")
+    findings = evaluate(repo, Config(cargo_advisory=False))
+    assert any(item.rule == "syntax-error" and item.path == root for item in findings)
+
+
 def test_manifest_activation_checks_unchanged_complexity(repo: Path, commit, write):
     root = "src/core.txt"
     write(repo, "Cargo.toml", '[package]\nname = "app"\nversion = "0.1.0"\n')

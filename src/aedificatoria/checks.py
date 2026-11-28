@@ -117,7 +117,7 @@ def check_syntax_errors(ctx: Context) -> list[Finding]:
         base_adapter = _file_adapter(item.base_path, base_alternates)
         base_text = ctx.base_text(item.base_path)
         if (
-            base_adapter is not None
+            base_adapter is adapter
             and languages.syntax_error(base_adapter, item.base_path, base_text) is not None
         ):
             continue
