@@ -96,6 +96,58 @@ def test_evaluate_gitlab_with_fake_client(repo: Path, tmp_path: Path):
     assert any("public API grew" in item.message for item in points[1].regressions)
 
 
+def test_evaluate_gitlab_limits_tip_first_commits(repo: Path, commit, write, monkeypatch):
+    write(repo, "app.py", "pass\n")
+    commit(repo, "outside window")
+    write(repo, "app.py", "def one() -> int:\n    return 1\n")
+    commit(repo, "parent")
+    write(repo, "app.py", "def one() -> int:\n    return 1\n\ndef two() -> int:\n    return 2\n")
+    commit(repo, "tip")
+    tip, parent, outside = subprocess.run(
+        ["git", "-C", str(repo), "log", "-3", "--format=%H"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.splitlines()
+    project = "projects/group%2Frepo"
+    responses: dict[str, object] = {
+        f"{project}/merge_requests/7/commits?per_page=100": [
+            {
+                "id": tip,
+                "title": "tip",
+                "authored_date": "2026-01-02T00:00:00Z",
+                "parent_ids": [parent],
+            },
+            {
+                "id": parent,
+                "title": "parent",
+                "authored_date": "2026-01-03T00:00:00Z",
+                "parent_ids": [outside],
+            },
+            {
+                "id": outside,
+                "title": "outside window",
+                "authored_date": "2026-01-01T00:00:00Z",
+                "parent_ids": [],
+            },
+        ],
+    }
+    for sha in (tip, parent):
+        path = f"{project}/repository/commits/{sha}"
+        responses[path] = {"stats": {"additions": 3, "deletions": 0}}
+        responses[f"{path}/diff?per_page=100"] = [{"new_path": "app.py"}]
+    client = gitlab.GitLabClient("group/repo")
+
+    def fake_run(path: str, paginate: bool = False) -> bytes:
+        return json.dumps(responses[path]).encode()
+
+    monkeypatch.setattr(client, "_run", fake_run)
+    points = history.evaluate_forge(repo, Config(), 7, 2, client)
+    assert [point.commit for point in points] == [parent, tip]
+    assert not points[0].regressions
+    assert any("public API grew" in item.message for item in points[1].regressions)
+
+
 def test_history_gitlab_cli(repo: Path, tmp_path: Path, monkeypatch, capsys):
     roots = _roots(tmp_path)
 

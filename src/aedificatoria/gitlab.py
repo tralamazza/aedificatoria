@@ -129,7 +129,8 @@ class GitLabClient:
         if not isinstance(payload, list):
             raise ForgeError(f"unexpected MR commit payload for !{mr}")
         commits: list[ForgeCommit] = []
-        for item in payload[-max(1, limit) :]:
+        # GitLab returns the tip first; select the window before reversing it.
+        for item in reversed(payload[: max(1, limit)]):
             commit = self._parse_commit(item)
             if commit is None:
                 continue

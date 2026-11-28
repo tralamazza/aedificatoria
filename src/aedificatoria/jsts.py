@@ -27,6 +27,7 @@ from .syntax import tree_sitter_error
 
 NAME = "javascript"
 EXTENSIONS = (".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts")
+_CONFIG_NAMES = frozenset({"tsconfig.json", "jsconfig.json"})
 
 STDLIB = frozenset(
     {
@@ -771,7 +772,7 @@ def _repo_files(root: Path) -> tuple[list[str], list[str], list[str]]:
             continue
         if name == "package.json":
             manifests.append(rel)
-        elif name in {"tsconfig.json", "jsconfig.json"}:
+        elif name in _CONFIG_NAMES:
             configs.append(rel)
         elif name.endswith(EXTENSIONS):
             sources.append(rel)
@@ -887,19 +888,29 @@ def _load_jsonc(root: Path, rel: str) -> dict[str, object] | None:
     return data if isinstance(data, dict) else None
 
 
-def _extends_path(root: Path, current: str, value: object) -> str | None:
+def _extends_path(root: Path, current: str, value: object, dependencies: set[str]) -> str | None:
     if not isinstance(value, str) or not value.startswith((".", "/")):
         return None
-    base = (root / current).parent
-    candidate = (base / value).resolve()
-    if not candidate.is_relative_to(root.resolve()):
+    root = root.resolve()
+    reference = (root / current).parent / value
+    candidate = reference.resolve()
+    if reference != candidate:
+        lexical = Path(os.path.abspath(reference))
+        if lexical.is_relative_to(root):
+            dependencies.add(lexical.relative_to(root).as_posix())
+    if not candidate.is_relative_to(root):
         return None
     choices = [candidate]
     if candidate.suffix == "":
         choices.extend([Path(str(candidate) + ".json"), candidate / "tsconfig.json"])
     for choice in choices:
-        if choice.is_file() and choice.is_relative_to(root.resolve()):
-            return choice.relative_to(root.resolve()).as_posix()
+        if not choice.is_relative_to(root):
+            continue
+        rel = choice.relative_to(root).as_posix()
+        # A missing candidate can appear later and take precedence over a fallback.
+        dependencies.add(rel)
+        if choice.is_file():
+            return rel
     return None
 
 
@@ -908,15 +919,16 @@ def _inherited_tsconfig(
     rel: str,
     data: dict[str, object],
     seen: set[str],
+    dependencies: set[str],
 ) -> _TsConfig | None:
     inherited: _TsConfig | None = None
     extends = data.get("extends")
     values = extends if isinstance(extends, list) else [extends]
     for value in values:
-        parent_rel = _extends_path(root, rel, value)
+        parent_rel = _extends_path(root, rel, value, dependencies)
         if parent_rel is None:
             continue
-        parent = _read_tsconfig(root, parent_rel, seen)
+        parent = _read_tsconfig(root, parent_rel, dependencies, seen)
         if parent is not None:
             inherited = parent
     return inherited
@@ -940,7 +952,9 @@ def _path_mapping(
     return tuple(parsed)
 
 
-def _read_tsconfig(root: Path, rel: str, seen: set[str] | None = None) -> _TsConfig | None:
+def _read_tsconfig(
+    root: Path, rel: str, dependencies: set[str], seen: set[str] | None = None
+) -> _TsConfig | None:
     seen = set() if seen is None else seen
     if rel in seen:
         return None
@@ -949,7 +963,7 @@ def _read_tsconfig(root: Path, rel: str, seen: set[str] | None = None) -> _TsCon
     if data is None:
         return None
 
-    inherited = _inherited_tsconfig(root, rel, data, seen)
+    inherited = _inherited_tsconfig(root, rel, data, seen, dependencies)
     config_dir = posixpath.dirname(rel) or "."
     compiler = data.get("compilerOptions")
     compiler = compiler if isinstance(compiler, dict) else {}
@@ -970,6 +984,8 @@ class RepoIndex:
         self.deps: dict[str, tuple[str, int]] = {}
         self.files: dict[str, JsFile] = {}
         self.tsconfigs: dict[str, _TsConfig] = {}
+        self._config_paths: list[str] = []
+        self._config_dependencies: set[str] = set()
         self._scan()
 
     def _scan(self) -> None:
@@ -995,8 +1011,10 @@ class RepoIndex:
 
     def _load_configs(self, configs: list[str]) -> None:
         self.tsconfigs = {}
+        self._config_paths = configs
+        self._config_dependencies.clear()
         for rel in configs:
-            config = _read_tsconfig(self.root, rel)
+            config = _read_tsconfig(self.root, rel, self._config_dependencies)
             if config is not None:
                 self.tsconfigs[posixpath.dirname(rel)] = config
 
@@ -1030,7 +1048,8 @@ class RepoIndex:
         changes: list[tuple[str, str | None, str | None]],
     ) -> None:
         manifests_changed = False
-        configs_changed = False
+        config_paths_changed = False
+        extends_changed = False
         for _status, old_path, new_path in changes:
             for path in (old_path, new_path):
                 if path is None or not path.endswith(EXTENSIONS):
@@ -1043,13 +1062,15 @@ class RepoIndex:
                     continue
                 name = posixpath.basename(path)
                 manifests_changed = manifests_changed or name == "package.json"
-                configs_changed = configs_changed or name.startswith(("tsconfig", "jsconfig"))
-        if manifests_changed or configs_changed:
+                config_paths_changed = config_paths_changed or name in _CONFIG_NAMES
+                extends_changed = extends_changed or path in self._config_dependencies
+        configs = self._config_paths
+        if manifests_changed or config_paths_changed:
             manifests, _sources, configs = _repo_files(self.root)
             if manifests_changed:
                 self._load_manifests(manifests)
-            if configs_changed:
-                self._load_configs(configs)
+        if config_paths_changed or extends_changed:
+            self._load_configs(configs)
 
     def package_of(self, rel: str) -> str:
         directory = posixpath.dirname(rel)

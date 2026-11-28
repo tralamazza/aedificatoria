@@ -8,7 +8,7 @@ from collections import Counter
 from dataclasses import asdict
 from pathlib import Path
 
-from . import baseline, cargo, languages
+from . import baseline, cargo, languages, rust
 from .config import Config, ConfigError, load_config
 from .model import SEVERITY_RANK, ChangedFile, Context, Finding, TestInfo
 from .pyast import (
@@ -441,7 +441,10 @@ def check_baseline(ctx: Context) -> list[Finding]:
                 path=ctx.config.baseline_path,
             )
         ]
-    return baseline.compare(previous, baseline.collect(ctx.repo, ctx.config), ctx.config)
+    head = baseline._collect(
+        ctx.repo, ctx.config, legacy_rust_api=previous["version"] in baseline._LEGACY_VERSIONS
+    )
+    return baseline.compare(previous, head, ctx.config)
 
 
 def check_test_tampering(ctx: Context) -> list[Finding]:
@@ -563,16 +566,6 @@ def check_complexity(ctx: Context) -> list[Finding]:
     return findings
 
 
-_OVERLOAD_PREFIX = "overloads:"
-_OVERLOAD_SEPARATOR = "\x1f"
-
-
-def _api_signatures(value: str) -> set[str]:
-    if value.startswith(_OVERLOAD_PREFIX):
-        return set(value[len(_OVERLOAD_PREFIX) :].split(_OVERLOAD_SEPARATOR))
-    return {value}
-
-
 def _api_surface_change(
     base_surface: dict[str, str], head_surface: dict[str, str]
 ) -> tuple[list[str], list[str]]:
@@ -580,7 +573,7 @@ def _api_surface_change(
     changed = sorted(
         name
         for name in set(base_surface) & set(head_surface)
-        if not _api_signatures(base_surface[name]) <= _api_signatures(head_surface[name])
+        if not languages._compatible_signature(base_surface[name], head_surface[name])
     )
     return removed, changed
 
@@ -654,12 +647,35 @@ def _api_surface(root: Path, path: str, tree, adapter, config: Config) -> dict[s
     return adapter.public_api(tree) if tree is not None else {}
 
 
+def _surface_api_finding(
+    ctx: Context,
+    valid_adrs: list[ChangedFile],
+    path: str,
+    base_surface: dict[str, str],
+    head_surface: dict[str, str],
+) -> Finding | None:
+    removed, changed = _api_surface_change(base_surface, head_surface)
+    if not removed and not changed:
+        return None
+    severity, message = _api_severity(ctx, valid_adrs, path)
+    return Finding(
+        "public-api",
+        severity,
+        message,
+        path=path,
+        evidence=_api_evidence(base_surface, head_surface, removed, changed),
+    )
+
+
 def _file_api_finding(
-    ctx: Context, item: ChangedFile, valid_adrs: list[ChangedFile]
+    ctx: Context,
+    item: ChangedFile,
+    valid_adrs: list[ChangedFile],
 ) -> Finding | None:
     adapter = languages.get(item.path)
     if (
         adapter is None
+        or adapter.name == rust.NAME
         or not ctx.config.is_api(item.path)
         or ctx.config.is_metric_excluded(item.path)
     ):
@@ -674,26 +690,44 @@ def _file_api_finding(
     )
     base_surface = _api_surface(ctx.base_dir, item.base_path, base_tree, adapter, ctx.config)
     head_surface = _api_surface(ctx.repo, item.path, head_tree, adapter, ctx.config)
-    removed, changed = _api_surface_change(base_surface, head_surface)
-    if not removed and not changed:
-        return None
-    severity, message = _api_severity(ctx, valid_adrs, item.path)
-    return Finding(
-        "public-api",
-        severity,
-        message,
-        path=item.path,
-        evidence=_api_evidence(base_surface, head_surface, removed, changed),
+    return _surface_api_finding(ctx, valid_adrs, item.path, base_surface, head_surface)
+
+
+def _rust_api_findings(
+    ctx: Context, files: list[ChangedFile], valid_adrs: list[ChangedFile]
+) -> list[Finding]:
+    paths = {path for item in files for path in (item.base_path, item.path)}
+    # An invalid comparison manifest has no reliable previous API. A repair
+    # still checks the valid candidate and any existing baseline.
+    base = rust._project_api(
+        ctx.base_dir, ctx.config, strict_manifests=False, changed_paths=paths
     )
+    head = rust._api_lookup(rust._project_api(ctx.repo, ctx.config, changed_paths=paths) or {})
+    renames = {
+        item.base_path: item.path
+        for item in files
+        if item.status == "R"
+    }
+    findings: list[Finding] = []
+    for old_path, base_surface in sorted((base or {}).items()):
+        path = renames.get(old_path, old_path)
+        head_surface = rust._matching_api(base_surface, old_path, head, renames)
+        if base_surface != head_surface:
+            finding = _surface_api_finding(ctx, valid_adrs, path, base_surface, head_surface)
+            if finding is not None:
+                findings.append(finding)
+    return findings
 
 
 def check_public_api(ctx: Context) -> list[Finding]:
     valid_adrs = [item for item in _adr_changes(ctx) if _adr_valid(ctx, item)[0]]
+    relevant = _relevant(ctx)
     findings = [
         finding
-        for item in _relevant(ctx)
+        for item in relevant
         if (finding := _file_api_finding(ctx, item, valid_adrs)) is not None
     ]
+    findings.extend(_rust_api_findings(ctx, relevant, valid_adrs))
     findings.extend(_package_api_findings(ctx, valid_adrs))
     return findings
 
@@ -766,8 +800,8 @@ def check_new_dependencies(ctx: Context) -> list[Finding]:
     local: dict[str, set[str]] = {}
 
     findings: list[Finding] = []
-    for module in new_modules:
-        path, line, language = head_imports[module]
+    for language, module in new_modules:
+        path, line = head_imports[language, module]
         if module in allowed:
             continue
         if language not in local:
@@ -895,6 +929,10 @@ def run_checks(ctx: Context) -> list[Finding]:
         check_adr_quality,
         check_cargo_advisory,
     ):
-        findings.extend(check(ctx))
+        try:
+            findings.extend(check(ctx))
+        except rust._CargoManifestError as exc:
+            findings.append(Finding("cargo-manifest", "error", exc.reason, path=exc.path))
+            break
     findings.sort(key=lambda item: (-SEVERITY_RANK[item.severity], item.path, item.line or 0, item.rule))
     return findings

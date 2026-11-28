@@ -16,13 +16,14 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
-from . import jsts, languages, pyast
+from . import jsts, languages, pyast, rust
 from .config import Config
 from .git import _SKIP_DIRS, tracked_source_files
 from .model import Finding, TestInfo
 from .paths import ConfinedPathError, confined, read_text
 
-VERSION = 3
+VERSION = 4
+_LEGACY_VERSIONS = {1, 2, 3}
 _EVIDENCE = "Run `aed baseline` with an accepted ADR to reset the ratchet."
 
 
@@ -31,7 +32,7 @@ class BaselineError(RuntimeError):
 
 
 def _source_files(root: Path, config: Config) -> list[str]:
-    return tracked_source_files(root, config, languages.extensions())
+    return tracked_source_files(root, config, (*languages.extensions(), "Cargo.toml"))
 
 
 def _mapping(value: object) -> dict[str, Any]:
@@ -50,7 +51,8 @@ def _file_facts(
     tree = adapter.parse_text("cached" + extension, text)
     if tree is None:
         return TestInfo(frozenset(), 0, frozenset()), {}, {}
-    return adapter.test_info(tree), adapter.complexity(tree), adapter.public_api(tree)
+    surface = {} if adapter_name == rust.NAME else adapter.public_api(tree)
+    return adapter.test_info(tree), adapter.complexity(tree), surface
 
 
 def _collect_file(root: Path, rel: str, config: Config, data: dict[str, Any]) -> None:
@@ -83,12 +85,14 @@ def _collect_file(root: Path, rel: str, config: Config, data: dict[str, Any]) ->
 
 def _dependencies(root: Path, config: Config) -> list[str]:
     imports = languages.project_imports(root, config)
-    local = {name: languages.local_packages(root, config, name) for name in languages.names()}
-    found: set[str] = set()
-    for module, (_path, _line, language) in imports.items():
-        if module in local.get(language, set()) or languages.is_stdlib(language, module):
+    local: dict[str, set[str]] = {}
+    found: list[str] = []
+    for language, module in imports:
+        if language not in local:
+            local[language] = languages.local_packages(root, config, language)
+        if module in local[language] or languages.is_stdlib(language, module):
             continue
-        found.add(module)
+        found.append(f"{language}:{module}")
     return sorted(found)
 
 
@@ -112,14 +116,16 @@ def _finish(
 
 
 def _copy_data(previous: dict[str, Any]) -> dict[str, Any]:
+    alternate_paths = _alternate_rust_paths(previous)
     return {
         "version": VERSION,
         "complexity": {key: dict(value) for key, value in _mapping(previous.get("complexity")).items()},
-        "api": {key: dict(value) for key, value in _mapping(previous.get("api")).items()},
+        "api": {key: _api_symbols(value) for key, value in _mapping(previous.get("api")).items()},
         "dependencies": list(previous.get("dependencies") or []),
         "edges": list(previous.get("edges") or []),
         "tests": {key: dict(value) for key, value in _mapping(previous.get("tests")).items()},
         "test_cases": {key: dict(value) for key, value in _mapping(previous.get("test_cases")).items()},
+        **({"rust_api_paths": sorted(alternate_paths)} if alternate_paths else {}),
     }
 
 
@@ -138,6 +144,32 @@ def _refresh_initializers(root: Path, config: Config, data: dict[str, Any]) -> N
         _collect_file(root, rel, config, data)
 
 
+def _alternate_rust_paths(data: dict[str, Any]) -> set[str]:
+    paths = data.get("rust_api_paths")
+    return {path for path in paths if isinstance(path, str)} if isinstance(paths, list) else set()
+
+
+def _replace_rust_api(data: dict[str, Any], surfaces: dict[str, dict[str, str]]) -> None:
+    api = data["api"]
+    for rel in tuple(api):
+        if rel.endswith(rust.EXTENSIONS):
+            del api[rel]
+    for rel in _alternate_rust_paths(data):
+        symbols = api.get(rel, {})
+        remaining = {name: sig for name, sig in symbols.items() if not rust._is_crate_symbol(name)}
+        if remaining:
+            api[rel] = remaining
+        else:
+            api.pop(rel, None)
+    alternate_paths = sorted(rel for rel in surfaces if not rel.endswith(rust.EXTENSIONS))
+    if alternate_paths:
+        data["rust_api_paths"] = alternate_paths
+    else:
+        data.pop("rust_api_paths", None)
+    for rel, surface in surfaces.items():
+        api.setdefault(rel, {}).update(surface)
+
+
 def update(
     previous: dict[str, Any],
     root: Path,
@@ -151,15 +183,21 @@ def update(
     if not preserve_index:
         jsts._clear_index_cache()
     changed_python = False
+    changed_paths: set[str] = set()
     for _status, old_path, new_path in changes:
         _drop_file(data, old_path)
         _drop_file(data, new_path)
         if any(path and path.endswith(".py") for path in (old_path, new_path)):
             changed_python = True
+        changed_paths.update(path for path in (old_path, new_path) if path is not None)
         if new_path is not None:
             _collect_file(root, new_path, config, data)
     if changed_python:
         _refresh_initializers(root, config, data)
+    legacy = previous.get("version") in _LEGACY_VERSIONS
+    surfaces = rust._project_api(root, config, changed_paths=None if legacy else changed_paths)
+    if surfaces is not None:
+        _replace_rust_api(data, surfaces)
     return _finish(root, config, data, preserve_index=preserve_index)
 
 
@@ -168,6 +206,16 @@ def collect(
     config: Config,
     *,
     preserve_index: bool = False,
+) -> dict[str, Any]:
+    return _collect(root, config, preserve_index=preserve_index)
+
+
+def _collect(
+    root: Path,
+    config: Config,
+    *,
+    preserve_index: bool = False,
+    legacy_rust_api: bool = False,
 ) -> dict[str, Any]:
     data: dict[str, Any] = {
         "version": VERSION,
@@ -178,8 +226,11 @@ def collect(
         "tests": {},
         "test_cases": {},
     }
-    for rel in _source_files(root, config):
+    sources = _source_files(root, config)
+    for rel in sources:
         _collect_file(root, rel, config, data)
+    if any(rust._rust_api_path(rel) for rel in sources):
+        _replace_rust_api(data, rust._project_api(root, config, legacy=legacy_rust_api) or {})
     return _finish(root, config, data, preserve_index=preserve_index)
 
 
@@ -204,7 +255,7 @@ def load(root: Path, path: str) -> dict[str, Any] | None:
         data = json.loads(candidate.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise BaselineError(str(exc)) from exc
-    if not isinstance(data, dict) or data.get("version") not in {1, 2, VERSION}:
+    if not isinstance(data, dict) or data.get("version") not in {*_LEGACY_VERSIONS, VERSION}:
         raise BaselineError(f"unsupported baseline format (expected version {VERSION})")
     return data
 
@@ -284,13 +335,26 @@ def _api_symbols(value: object) -> dict[str, str]:
     return {}
 
 
+def _rust_api_lookup(data: dict[str, Any], api: dict[str, Any]) -> dict[tuple[str, str], str]:
+    alternates = _alternate_rust_paths(data)
+    return rust._api_lookup({
+        rel: _api_symbols(symbols) for rel, symbols in api.items()
+        if rel.endswith(rust.EXTENSIONS) or rel in alternates
+    })
+
+
 def _api_findings(baseline: dict[str, Any], head: dict[str, Any], config: Config) -> list[Finding]:
     base_map = _mapping(baseline.get("api"))
     head_map = _mapping(head.get("api"))
+    rust_head = _rust_api_lookup(head, head_map)
+    alternates = _alternate_rust_paths(baseline)
     findings: list[Finding] = []
     for file, symbols in base_map.items():
         base_symbols = _api_symbols(symbols)
-        head_symbols = _api_symbols(head_map.get(file))
+        if file.endswith(rust.EXTENSIONS) or file in alternates:
+            head_symbols = rust._matching_api(base_symbols, file, rust_head)
+        else:
+            head_symbols = _api_symbols(head_map.get(file))
         for symbol, signature in base_symbols.items():
             if symbol not in head_symbols:
                 findings.append(
@@ -302,7 +366,9 @@ def _api_findings(baseline: dict[str, Any], head: dict[str, Any], config: Config
                         evidence=_EVIDENCE,
                     )
                 )
-            elif signature and head_symbols[symbol] and signature != head_symbols[symbol]:
+            elif signature and head_symbols[symbol] and not languages._compatible_signature(
+                signature, head_symbols[symbol]
+            ):
                 findings.append(
                     Finding(
                         "baseline",
@@ -333,7 +399,10 @@ def _dependency_findings(
 ) -> list[Finding]:
     base = set(baseline.get("dependencies") or [])
     current = set(head.get("dependencies") or [])
-    added = sorted(current - base)
+    if baseline.get("version") in _LEGACY_VERSIONS:
+        added = sorted(key for key in current if key.partition(":")[2] not in base)
+    else:
+        added = sorted(current - base)
     if len(added) <= max(0, config.max_baseline_dependency_growth):
         return []
     listing = ", ".join(added[:8])

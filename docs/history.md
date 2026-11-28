@@ -16,6 +16,10 @@ zero growth caps so accepted regressions become visible.
 
 `--jobs N` parallelizes local metric collection. Each worker gets its own parser
 and temporary worktree; order and JSON match `--jobs 1`. Keep `N <= CPU cores`.
+
+Changes in local `tsconfig.json` and `jsconfig.json` inheritance chains can
+affect dependency and package-edge metrics even when no source files change.
+
 Forge API modes do not use `--jobs` and cannot be combined with `--since` or
 `--head`.
 
@@ -148,15 +152,19 @@ glab auth login        # or export GITLAB_TOKEN
 aed history --gitlab-mr 123 --repo group/subgroup/repo --limit 20
 ```
 
-Uses `glab api` to list MR commits, downloads a source archive per commit, and
-reads commit stats plus the diff list. Project paths may contain subgroups and
-are URL-encoded. `glab` handles auth, pagination, `GITLAB_TOKEN`/`OAUTH_TOKEN`,
-and `GITLAB_HOST`. Same non-hermetic and retention limits as GitHub.
+Uses `glab api` to list MR commits, selects the newest `--limit` from the
+tip-first list, and analyzes them oldest first. It reads commit stats and the
+diff list and downloads source archives for commits not available locally.
+Project paths may contain subgroups and are URL-encoded. `glab` handles auth,
+pagination, `GITLAB_TOKEN`/`OAUTH_TOKEN`, and `GITLAB_HOST`. Same non-hermetic
+and retention limits as GitHub.
 
 ## Limits
 
 - Local history uses the current configuration for every commit.
 - Historical ADRs, one-way doors, and config weakening are not re-evaluated.
+- History stops with a diagnostic if a manifest needed for Rust API collection
+  cannot be read or parsed, or declares an invalid explicit library target.
 - Cost grows with `--limit` (and substantially with `--all`).
 - Squash detection from `(#N)` is a message heuristic.
 - `--all` does not recover internals from a squash and does not change a merge

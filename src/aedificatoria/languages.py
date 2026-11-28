@@ -111,6 +111,17 @@ def abi_surface(adapter: Adapter, path: str, text: str | None) -> dict[str, str]
     return {}
 
 
+def _compatible_signature(before: str, after: str) -> bool:
+    if before == after:
+        return True
+    prefix = cfamily._OVERLOAD_PREFIX
+    if not after.startswith(prefix):
+        return False
+    sep = cfamily._OVERLOAD_SEPARATOR
+    old = before[len(prefix) :].split(sep) if before.startswith(prefix) else [before]
+    return set(old).issubset(after[len(prefix) :].split(sep))
+
+
 def names() -> list[str]:
     return [adapter.name for adapter in ADAPTERS]
 
@@ -135,12 +146,12 @@ def package_graph(root: Path, config: Config) -> tuple[set[tuple[str, str]], set
     return edges, packages
 
 
-def project_imports(root: Path, config: Config) -> dict[str, tuple[str, int, str]]:
-    """Map each imported module to (path, line, language) for the first site."""
-    found: dict[str, tuple[str, int, str]] = {}
+def project_imports(root: Path, config: Config) -> dict[tuple[str, str], tuple[str, int]]:
+    """Map (language, module) to its first import site."""
+    found: dict[tuple[str, str], tuple[str, int]] = {}
     for adapter in ADAPTERS:
-        for module, (path, line) in adapter.project_imports(root, config).items():
-            found.setdefault(module, (path, line, adapter.name))
+        for module, site in adapter.project_imports(root, config).items():
+            found[adapter.name, module] = site
     return found
 
 
