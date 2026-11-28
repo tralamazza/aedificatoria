@@ -289,7 +289,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: tralamazza/aedificatoria@v0.1.8
+      - uses: tralamazza/aedificatoria@v0.1.9
 ```
 
 The action resolves the base from the event (`pull_request.base.sha`,
